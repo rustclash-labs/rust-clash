@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       api_level:
-        description: "Android Emulator API level (x86_64 google_apis)"
+        description: "Single Android Emulator API level (when full_matrix is false)"
         required: false
         type: choice
         default: "34"
@@ -12,6 +12,11 @@ on:
           - "34"
           - "35"
           - "33"
+      full_matrix:
+        description: "Run all three API levels (33, 34, 35) in parallel (free on public repo)"
+        required: false
+        type: boolean
+        default: false
   pull_request:
     branches: [main]
     paths:
@@ -34,9 +39,13 @@ env:
 
 jobs:
   android-emulator-e2e:
-    name: Android KVM Emulator E2E (API ${{ inputs.api_level || '34' }})
+    name: Android KVM Emulator E2E (API ${{ matrix.api_level }})
     runs-on: ubuntu-latest
     timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        api_level: ${{ fromJSON(inputs.full_matrix && '["33", "34", "35"]' || format('["{0}"]', inputs.api_level || '34')) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -115,7 +124,7 @@ jobs:
       - name: Run Real Android Emulator E2E Suite (JNI + Keystore + VpnService TUN + Compose UI)
         uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         with:
-          api-level: ${{ inputs.api_level || '34' }}
+          api-level: ${{ matrix.api_level }}
           target: google_apis
           arch: x86_64
           profile: pixel_7
@@ -130,7 +139,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: android-emulator-e2e-api-${{ inputs.api_level || '34' }}
+          name: android-emulator-e2e-api-${{ matrix.api_level }}
           path: android-emulator-artifacts/
           retention-days: 14
           if-no-files-found: warn

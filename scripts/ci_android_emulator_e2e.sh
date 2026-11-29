@@ -37,6 +37,26 @@ adb pull /data/local/tmp/rustclash-e2e-screenshots/. "$OUT_DIR/screenshots/" || 
 if [[ -f "$OUT_DIR/screenshots/dumpsys-meminfo-live.txt" ]]; then
     mv "$OUT_DIR/screenshots/dumpsys-meminfo-live.txt" "$OUT_DIR/dumpsys-meminfo-live.txt"
 fi
+
+# Real Android PackageManager in-place upgrade smoke check (install -> cold launch -> install -r -> relaunch)
+X86_64_APK="$(find "$ANDROID_DIR/app/build/outputs/apk/debug" -name '*x86_64*debug.apk' | head -n 1 || true)"
+if [[ "$TEST_EXIT" -eq 0 && -n "$X86_64_APK" && -f "$X86_64_APK" ]]; then
+    echo "[emulator-e2e] Running real in-place APK upgrade smoke check ($X86_64_APK)..."
+    adb install -r "$X86_64_APK"
+    adb shell am start -W -n "${PKG}/io.github.rustclashlabs.rustclash.MainActivity"
+    sleep 2
+    adb install -r "$X86_64_APK"
+    adb shell am start -W -n "${PKG}/io.github.rustclashlabs.rustclash.MainActivity"
+    sleep 2
+    APP_PID="$(adb shell pidof "$PKG" | tr -d '\r' || true)"
+    if [[ -z "$APP_PID" ]]; then
+        echo "[emulator-e2e] ERROR: App process not running after in-place upgrade!" >&2
+        TEST_EXIT=1
+    else
+        echo "[emulator-e2e] In-place upgrade succeeded; app alive (pid=$APP_PID)."
+    fi
+fi
+
 adb logcat -d -v threadtime > "$OUT_DIR/logcat-full.txt" || true
 adb logcat -b crash -d -v threadtime > "$OUT_DIR/logcat-crash.txt" || true
 adb shell ip addr show > "$OUT_DIR/ip-addr.txt" 2>&1 || true

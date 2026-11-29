@@ -9,6 +9,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.performClick
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -83,6 +84,55 @@ class EmulatorUiNavigationE2eTest {
             composeRule.waitForIdle()
             Thread.sleep(350L)
             captureTabScreenshot(screenshotName)
+        }
+    }
+
+    @Test
+    fun darkModeAndLargeFontScaleVisualCapture() {
+        dismissSystemAnrDialogs()
+        composeRule.waitForIdle()
+        try {
+            val settingsTab = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab) and
+                hasText(MainDestination.SETTINGS.label)
+            composeRule.onNode(settingsTab).assertIsDisplayed().performClick()
+            composeRule.waitForIdle()
+
+            // Switch to Dark Mode via inline segmented control on Settings screen.
+            composeRule.onAllNodesWithText("深色").onLast().assertIsDisplayed().performClick()
+            composeRule.waitForIdle()
+
+            // Apply 1.3x large system font scale (also exercises Activity recreation & state restore).
+            uiDevice.executeShellCommand("settings put system font_scale 1.3")
+            Thread.sleep(900L)
+            dismissSystemAnrDialogs()
+            composeRule.waitForIdle()
+
+            val darkSteps = listOf(
+                MainDestination.SETTINGS to "09-dark-settings-large-font.png",
+                MainDestination.HOME to "10-dark-home-large-font.png",
+                MainDestination.NODES to "11-dark-nodes-large-font.png",
+                MainDestination.RULES to "12-dark-rules-large-font.png",
+            )
+            for ((destination, screenshotName) in darkSteps) {
+                val tabMatcher = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab) and
+                    hasText(destination.label)
+                composeRule.onNode(tabMatcher).assertIsDisplayed().performClick()
+                composeRule.waitForIdle()
+                Thread.sleep(400L)
+                captureTabScreenshot(screenshotName)
+            }
+        } finally {
+            runCatching { uiDevice.executeShellCommand("settings put system font_scale 1.0") }
+            runCatching {
+                val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+                ctx.getSharedPreferences(
+                    io.github.rustclashlabs.rustclash.vpn.RustClashVpnService.PREFS_VPN_SETTINGS,
+                    android.content.Context.MODE_PRIVATE,
+                ).edit().putString(
+                    io.github.rustclashlabs.rustclash.vpn.RustClashVpnService.KEY_THEME_MODE,
+                    "SYSTEM",
+                ).commit()
+            }
         }
     }
 
