@@ -42,11 +42,12 @@ fi
 X86_64_APK="$(find "$ANDROID_DIR/app/build/outputs/apk/debug" -name '*x86_64*debug.apk' | head -n 1 || true)"
 if [[ "$TEST_EXIT" -eq 0 && -n "$X86_64_APK" && -f "$X86_64_APK" ]]; then
     echo "[emulator-e2e] Running real in-place APK upgrade smoke check ($X86_64_APK)..."
-    adb install -r "$X86_64_APK"
-    adb shell am start -W -n "${PKG}/io.github.rustclashlabs.rustclash.MainActivity"
+    adb install -r -g "$X86_64_APK"
+    adb shell am start -W -S -n "${PKG}/io.github.rustclashlabs.rustclash.MainActivity"
     sleep 2
-    adb install -r "$X86_64_APK"
-    adb shell am start -W -n "${PKG}/io.github.rustclashlabs.rustclash.MainActivity"
+    adb install -r -g "$X86_64_APK"
+    sleep 1
+    adb shell am start -W -S -n "${PKG}/io.github.rustclashlabs.rustclash.MainActivity"
     sleep 2
     APP_PID="$(adb shell pidof "$PKG" | tr -d '\r' || true)"
     if [[ -z "$APP_PID" ]]; then
