@@ -271,9 +271,13 @@ class EmulatorVpnAndJniE2eTest {
             val diagJson = JSONObject(NativeBridge.nativeGetDiagnosticsJson(20))
             assertTrue("nativeGetDiagnosticsJson failed: $diagJson", diagJson.optBoolean("ok"))
 
-            // Capture a real screenshot while VPN is connected in foreground.
+            // Capture a real screenshot and live memory snapshot while VPN is connected in foreground.
             Thread.sleep(600L)
             saveScreenshot("06-home-vpn-connected.png")
+            uiDevice.executeShellCommand(
+                "sh -c 'mkdir -p /data/local/tmp/rustclash-e2e-screenshots && " +
+                    "dumpsys meminfo ${targetContext.packageName} > /data/local/tmp/rustclash-e2e-screenshots/dumpsys-meminfo-live.txt'",
+            )
 
             // 7. Stop -> Restart -> Stop lifecycle cycle (catches FD leaks / stale session token bugs).
             stopVpnAndAwaitStopped()
@@ -412,6 +416,10 @@ class EmulatorVpnAndJniE2eTest {
         dir.mkdirs()
         val outFile = File(dir, fileName)
         val ok = uiDevice.takeScreenshot(outFile)
+        uiDevice.executeShellCommand(
+            "sh -c 'mkdir -p /data/local/tmp/rustclash-e2e-screenshots && " +
+                "cp \"${outFile.absolutePath}\" \"/data/local/tmp/rustclash-e2e-screenshots/$fileName\"'",
+        )
         Log.i(TAG, "Screenshot ${outFile.absolutePath}: ok=$ok (${outFile.length()} bytes)")
     }
 

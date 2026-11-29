@@ -90,6 +90,10 @@ class EmulatorUiNavigationE2eTest {
         dir.mkdirs()
         val outFile = File(dir, fileName)
         val ok = uiDevice.takeScreenshot(outFile)
+        uiDevice.executeShellCommand(
+            "sh -c 'mkdir -p /data/local/tmp/rustclash-e2e-screenshots && " +
+                "cp \"${outFile.absolutePath}\" \"/data/local/tmp/rustclash-e2e-screenshots/$fileName\"'",
+        )
         Log.i(TAG, "Captured UI screenshot ${outFile.absolutePath}: ok=$ok (${outFile.length()} bytes)")
         assertTrue("Screenshot $fileName must be non-empty", ok && outFile.length() > 1024L)
     }

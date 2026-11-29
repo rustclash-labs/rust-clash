@@ -16,9 +16,10 @@ echo "  SDK: $(adb shell getprop ro.build.version.sdk | tr -d '\r')"
 echo "  Release: $(adb shell getprop ro.build.version.release | tr -d '\r')"
 echo "  ABI: $(adb shell getprop ro.product.cpu.abi | tr -d '\r')"
 
-# Unlock screen and keep emulator awake during instrumented tests.
+# Unlock screen, clear previous artifacts, and keep emulator awake during instrumented tests.
 adb shell input keyevent 82 || true
 adb shell svc power stayon true || true
+adb shell rm -rf /data/local/tmp/rustclash-e2e-screenshots || true
 adb logcat -c || true
 
 TEST_EXIT=0
@@ -28,10 +29,12 @@ TEST_EXIT=0
 ) || TEST_EXIT=$?
 
 echo "[emulator-e2e] Collecting screenshots, logcat, and memory diagnostics (test exit=$TEST_EXIT)..."
-adb pull "/sdcard/Android/data/${PKG}/files/e2e-screenshots/." "$OUT_DIR/screenshots/" 2>/dev/null || true
+adb pull /data/local/tmp/rustclash-e2e-screenshots/. "$OUT_DIR/screenshots/" || true
+if [[ -f "$OUT_DIR/screenshots/dumpsys-meminfo-live.txt" ]]; then
+    mv "$OUT_DIR/screenshots/dumpsys-meminfo-live.txt" "$OUT_DIR/dumpsys-meminfo-live.txt"
+fi
 adb logcat -d -v threadtime > "$OUT_DIR/logcat-full.txt" || true
 adb logcat -b crash -d -v threadtime > "$OUT_DIR/logcat-crash.txt" || true
-adb shell dumpsys meminfo "$PKG" > "$OUT_DIR/dumpsys-meminfo.txt" 2>&1 || true
 adb shell ip addr show > "$OUT_DIR/ip-addr.txt" 2>&1 || true
 
 ls -lh "$OUT_DIR" "$OUT_DIR/screenshots" || true
