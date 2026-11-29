@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ANDROID_DIR="$REPO_ROOT/android"
+OUT_DIR="${E2E_ARTIFACT_DIR:-$REPO_ROOT/android-emulator-artifacts}"
+PKG="io.github.rustclashlabs.rustclash.debug"
+
+mkdir -p "$OUT_DIR/screenshots"
+
+echo "[emulator-e2e] Connected ADB devices:"
+adb devices -l
+
+echo "[emulator-e2e] Target emulator properties:"
+echo "  SDK: $(adb shell getprop ro.build.version.sdk | tr -d '\r')"
+echo "  Release: $(adb shell getprop ro.build.version.release | tr -d '\r')"
+echo "  ABI: $(adb shell getprop ro.product.cpu.abi | tr -d '\r')"
+
+# Unlock screen, suppress emulator launcher ANR popups, clear staging dir, and keep screen awake.
+adb shell input keyevent 82 || true
+adb shell svc power stayon true || true
+adb shell settings put secure anr_show_background 0 || true
+adb shell am force-stop com.google.android.apps.nexuslauncher || true
+adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS || true
+adb shell rm -rf /data/local/tmp/rustclash-e2e-screenshots || true
+adb shell mkdir -p /data/local/tmp/rustclash-e2e-screenshots || true
+adb logcat -c || true
+
+TEST_EXIT=0
+(
+    cd "$ANDROID_DIR"
+    ./gradlew --no-daemon :app:connectedDebugAndroidTest
+) || TEST_EXIT=$?
+
+echo "[emulator-e2e] Collecting screenshots, logcat, and memory diagnostics (test exit=$TEST_EXIT)..."
+adb pull /data/local/tmp/rustclash-e2e-screenshots/. "$OUT_DIR/screenshots/" || true
+if [[ -f "$OUT_DIR/screenshots/dumpsys-meminfo-live.txt" ]]; then
+    mv "$OUT_DIR/screenshots/dumpsys-meminfo-live.txt" "$OUT_DIR/dumpsys-meminfo-live.txt"
+fi
+adb logcat -d -v threadtime > "$OUT_DIR/logcat-full.txt" || true
+adb logcat -b crash -d -v threadtime > "$OUT_DIR/logcat-crash.txt" || true
+adb shell ip addr show > "$OUT_DIR/ip-addr.txt" 2>&1 || true
+
+ls -lh "$OUT_DIR" "$OUT_DIR/screenshots" || true
+
+if [[ -d "$ANDROID_DIR/app/build/reports/androidTests/connected" ]]; then
+    cp -r "$ANDROID_DIR/app/build/reports/androidTests/connected" "$OUT_DIR/androidTests-report"
+fi
+
+exit "$TEST_EXIT"

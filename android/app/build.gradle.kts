@@ -12,8 +12,9 @@ android {
         applicationId = "io.github.rustclashlabs.rustclash"
         minSdk = 26
         targetSdk = 35
-        versionCode = 47
-        versionName = "0.5.18"
+        versionCode = 46
+        versionName = "0.5.17"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     splits {
@@ -122,6 +123,7 @@ dependencies {
     implementation(composeBom)
     debugImplementation(composeBom)
     testImplementation(composeBom)
+    androidTestImplementation(composeBom)
 
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.appcompat:appcompat:1.7.0")
@@ -148,4 +150,11 @@ dependencies {
     testImplementation("com.google.zxing:core:3.5.3")
     testImplementation("org.robolectric:robolectric:4.14.1")
     testImplementation("androidx.compose.ui:ui-test-junit4")
+
+    androidTestImplementation("androidx.test:core-ktx:1.6.1")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test:rules:1.6.1")
+    androidTestImplementation("androidx.test.uiautomator:uiautomator:2.3.0")
+    androidTestImplementation("androidx.compose.ui:ui-test-junit4")
 }
