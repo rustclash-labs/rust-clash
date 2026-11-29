@@ -293,10 +293,12 @@ class EmulatorSubscriptionAndResilienceE2eTest {
         }
 
         val scenario = ActivityScenario.launch(MainActivity::class.java)
+        var originalLaunchIntent: Intent? = null
         try {
             dismissSystemAnrDialogs()
             composeRule.waitForIdle()
             scenario.onActivity { activity ->
+                originalLaunchIntent = Intent(activity.intent)
                 activity.startActivity(deepLinkIntent)
             }
             composeRule.waitUntil(timeoutMillis = 10_000L) {
@@ -320,6 +322,11 @@ class EmulatorSubscriptionAndResilienceE2eTest {
             assertTrue("Expected $nodeName to be persisted after confirming deep link dialog", imported)
         } finally {
             runCatching { NativeBridge.nativeDeleteNodePersisted(stateDir, nodeName) }
+            runCatching {
+                scenario.onActivity { activity ->
+                    originalLaunchIntent?.let { activity.setIntent(it) }
+                }
+            }
             scenario.close()
         }
     }
