@@ -20,6 +20,7 @@ echo "  ABI: $(adb shell getprop ro.product.cpu.abi | tr -d '\r')"
 adb shell input keyevent 82 || true
 adb shell svc power stayon true || true
 adb shell rm -rf /data/local/tmp/rustclash-e2e-screenshots || true
+adb shell mkdir -p /data/local/tmp/rustclash-e2e-screenshots || true
 adb logcat -c || true
 
 TEST_EXIT=0
