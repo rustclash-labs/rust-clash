@@ -288,14 +288,17 @@ class EmulatorSubscriptionAndResilienceE2eTest {
             Base64.NO_WRAP,
         )
         val deepLinkUri = "ss://$ssCreds@198.51.100.20:8388#$nodeName"
-        val deepLinkIntent = Intent(targetContext, MainActivity::class.java).apply {
-            action = Intent.ACTION_VIEW
-            data = Uri.parse(deepLinkUri)
+        val deepLinkIntent = Intent(Intent.ACTION_VIEW, Uri.parse(deepLinkUri)).apply {
+            setPackage(targetContext.packageName)
         }
 
-        val scenario = ActivityScenario.launch<MainActivity>(deepLinkIntent)
+        val scenario = ActivityScenario.launch(MainActivity::class.java)
         try {
             dismissSystemAnrDialogs()
+            composeRule.waitForIdle()
+            scenario.onActivity { activity ->
+                activity.startActivity(deepLinkIntent)
+            }
             composeRule.waitUntil(timeoutMillis = 10_000L) {
                 composeRule.onAllNodesWithText("确认外部导入请求").fetchSemanticsNodes().isNotEmpty()
             }
