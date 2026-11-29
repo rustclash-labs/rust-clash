@@ -12,6 +12,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.performClick
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.uiautomator.By
 import androidx.test.uiautomator.UiDevice
 import io.github.rustclashlabs.rustclash.ui.model.MainDestination
 import org.junit.Assert.assertTrue
@@ -51,10 +52,12 @@ class EmulatorUiNavigationE2eTest {
                 )
             }
         }
+        dismissSystemAnrDialogs()
     }
 
     @Test
     fun fiveMainTabsRenderCleanlyAndCaptureScreenshots() {
+        dismissSystemAnrDialogs()
         composeRule.waitForIdle()
         // Verify Home screen brand header renders on real Android Surface.
         assertTrue(
@@ -83,7 +86,18 @@ class EmulatorUiNavigationE2eTest {
         }
     }
 
+    private fun dismissSystemAnrDialogs() {
+        repeat(2) {
+            val closeBtn = uiDevice.findObject(By.res("android:id/aerr_close"))
+                ?: uiDevice.findObject(By.text("Close app"))
+                ?: return
+            closeBtn.click()
+            uiDevice.waitForIdle(1_000L)
+        }
+    }
+
     private fun captureTabScreenshot(fileName: String) {
+        dismissSystemAnrDialogs()
         val dir = InstrumentationRegistry.getInstrumentation()
             .targetContext
             .getExternalFilesDir("e2e-screenshots") ?: return

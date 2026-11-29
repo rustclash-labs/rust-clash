@@ -16,9 +16,12 @@ echo "  SDK: $(adb shell getprop ro.build.version.sdk | tr -d '\r')"
 echo "  Release: $(adb shell getprop ro.build.version.release | tr -d '\r')"
 echo "  ABI: $(adb shell getprop ro.product.cpu.abi | tr -d '\r')"
 
-# Unlock screen, clear previous artifacts, and keep emulator awake during instrumented tests.
+# Unlock screen, suppress emulator launcher ANR popups, clear staging dir, and keep screen awake.
 adb shell input keyevent 82 || true
 adb shell svc power stayon true || true
+adb shell settings put secure anr_show_background 0 || true
+adb shell am force-stop com.google.android.apps.nexuslauncher || true
+adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS || true
 adb shell rm -rf /data/local/tmp/rustclash-e2e-screenshots || true
 adb shell mkdir -p /data/local/tmp/rustclash-e2e-screenshots || true
 adb logcat -c || true

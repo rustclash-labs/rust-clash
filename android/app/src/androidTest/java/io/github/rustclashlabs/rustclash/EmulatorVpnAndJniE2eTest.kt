@@ -75,6 +75,7 @@ class EmulatorVpnAndJniE2eTest {
                 "appops set ${targetContext.packageName} ACTIVATE_VPN allow",
             )
         }
+        dismissSystemAnrDialogs()
     }
 
     @Test
@@ -417,7 +418,18 @@ class EmulatorVpnAndJniE2eTest {
         }
     }
 
+    private fun dismissSystemAnrDialogs() {
+        repeat(2) {
+            val closeBtn = uiDevice.findObject(By.res("android:id/aerr_close"))
+                ?: uiDevice.findObject(By.text("Close app"))
+                ?: return
+            closeBtn.click()
+            uiDevice.waitForIdle(1_000L)
+        }
+    }
+
     private fun saveScreenshot(fileName: String) {
+        dismissSystemAnrDialogs()
         val dir = targetContext.getExternalFilesDir("e2e-screenshots") ?: return
         dir.mkdirs()
         val outFile = File(dir, fileName)
