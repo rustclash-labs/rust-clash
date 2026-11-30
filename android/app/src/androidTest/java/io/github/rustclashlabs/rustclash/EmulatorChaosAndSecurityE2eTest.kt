@@ -152,7 +152,8 @@ class EmulatorChaosAndSecurityE2eTest {
             assertTrue("Expected positive /proc/self/task count, got $threadsBaseline", threadsBaseline > 0)
 
             // Phase B: 5 full connect -> verify tun0 -> disconnect cycles.
-            // Cycle 5 uses Context.stopService() to exercise Android 12-15 background onDestroy() teardown.
+            // Cycle 5 simulates Android 12-15 BackgroundServiceStartNotAllowedException on startService(ACTION_STOP_VPN)
+            // against a REAL bound VpnService + live tun0, exercising the in-process teardown fallback.
             for (cycle in 1..5) {
                 startVpnAndAwaitRunning(demoMode = true)
                 val ifaces = uiDevice.executeShellCommand("ip addr show")
@@ -161,15 +162,22 @@ class EmulatorChaosAndSecurityE2eTest {
                     stopVpnAndAwaitDisconnected()
                 } else {
                     val stopServiceIntent = Intent(targetContext, RustClashVpnService::class.java)
-                    targetContext.stopService(stopServiceIntent)
-                    val stoppedViaDestroy = pollUntil(timeoutMs = 10_000L) {
+                    val fallbackDispatched = RustClashVpnService.safeRequestStopVpnInternal(
+                        startStopIntent = {
+                            throw IllegalStateException("Simulated Android 12-15 BackgroundServiceStartNotAllowedException")
+                        },
+                        stopServiceFallback = { targetContext.stopService(stopServiceIntent) },
+                        inProcessStopFallback = { RustClashVpnService.requestStopInProcessIfAlive() },
+                    )
+                    assertTrue("Cycle 5 background stop fallback must dispatch", fallbackDispatched)
+                    val stoppedViaFallback = pollUntil(timeoutMs = 10_000L) {
                         RustClashVpnService.stateTracker.state == VpnLifecycleState.DISCONNECTED &&
                             !JSONObject(NativeBridge.nativeGetStatusJson()).optBoolean("running", false)
                     }
                     assertTrue(
-                        "Cycle 5 stopService() fallback failed to disconnect cleanly " +
+                        "Cycle 5 background stop fallback failed to disconnect cleanly " +
                             "(state=${RustClashVpnService.stateTracker.state}, status=${NativeBridge.nativeGetStatusJson()})",
-                        stoppedViaDestroy,
+                        stoppedViaFallback,
                     )
                 }
             }
@@ -550,10 +558,16 @@ class EmulatorChaosAndSecurityE2eTest {
             }
 
             composeRule.waitUntil(timeoutMillis = 10_000L) {
-                composeRule.onAllNodesWithText("确认外部导入请求").fetchSemanticsNodes().isNotEmpty()
+                composeRule.onAllNodesWithText("确认导入外部远程订阅").fetchSemanticsNodes().isNotEmpty()
             }
             composeRule.waitForIdle()
 
+            assertTrue(
+                "Rendered remote subscription confirmation dialog must show safe target host",
+                composeRule.onAllNodes(hasText("evil.example.invalid", substring = true))
+                    .fetchSemanticsNodes()
+                    .isNotEmpty(),
+            )
             assertTrue(
                 "Rendered confirmation dialog must NEVER expose raw subscription token '$uiSecret'",
                 composeRule.onAllNodes(hasText(uiSecret, substring = true)).fetchSemanticsNodes().isEmpty(),
@@ -561,7 +575,7 @@ class EmulatorChaosAndSecurityE2eTest {
 
             composeRule.onNodeWithText("取消 (Cancel)").assertIsDisplayed().performClick()
             composeRule.waitUntil(timeoutMillis = 5_000L) {
-                composeRule.onAllNodesWithText("确认外部导入请求").fetchSemanticsNodes().isEmpty()
+                composeRule.onAllNodesWithText("确认导入外部远程订阅").fetchSemanticsNodes().isEmpty()
             }
 
             val profilesAfterCancel = NativeBridge.nativeGetProfilesSnapshotJson(stateDir)

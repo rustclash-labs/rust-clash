@@ -2863,13 +2863,33 @@ class VpnConfigAndLifecycleTest {
             )
             assertTrue(fallbackInvoked)
 
-            // 4. Background startService throws AND service is no longer running -> reconciles stale STARTING to DISCONNECTED
+            // 4. Background startService throws -> prefers live in-process VpnService teardown over no-op Context.stopService()
+            var inProcessInvoked = false
+            var stopServiceCalledAfterInProcess = false
+            assertTrue(
+                RustClashVpnService.safeRequestStopVpnInternal(
+                    startStopIntent = { throw IllegalStateException("BackgroundServiceStartNotAllowed") },
+                    stopServiceFallback = {
+                        stopServiceCalledAfterInProcess = true
+                        true
+                    },
+                    inProcessStopFallback = {
+                        inProcessInvoked = true
+                        true
+                    },
+                ),
+            )
+            assertTrue(inProcessInvoked)
+            assertFalse(stopServiceCalledAfterInProcess)
+
+            // 5. Background startService throws AND service is no longer running -> reconciles stale STARTING to DISCONNECTED
             RustClashVpnService.stateTracker.onStartRequested()
             assertEquals(VpnLifecycleState.STARTING, RustClashVpnService.stateTracker.state)
             assertFalse(
                 RustClashVpnService.safeRequestStopVpnInternal(
                     startStopIntent = { throw IllegalStateException("BackgroundServiceStartNotAllowed") },
                     stopServiceFallback = { false },
+                    inProcessStopFallback = { false },
                 ),
             )
             assertEquals(VpnLifecycleState.DISCONNECTED, RustClashVpnService.stateTracker.state)
