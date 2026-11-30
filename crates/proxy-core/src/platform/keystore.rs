@@ -306,50 +306,26 @@ impl SecretVault {
         ))
     }
 
-    fn publish_master_key_atomic(
+    /// Android SELinux (`untrusted_app` -> `app_data_file`) unconditionally forbids `link(2)`
+    /// (`avc: denied { link }`). On Android, skip `fs::hard_link` and publish directly via atomic
+    /// `O_CREAT | O_EXCL` (`OpenOptions::create_new(true)`), avoiding kernel SELinux audit denials
+    /// and redundant temporary file writes.
+    const ALLOW_HARD_LINK_PUBLISH: bool = !cfg!(target_os = "android");
+
+    fn publish_file_no_overwrite(
         vault_dir: &Path,
-        key_path: &Path,
-        mut candidate: [u8; 32],
-    ) -> io::Result<[u8; 32]> {
-        let nonce = rand::rng().next_u64();
-        let tmp_path = vault_dir.join(format!(
-            "{MASTER_KEY_FILE}.tmp.{}.{nonce:016x}",
-            std::process::id()
-        ));
-        let write_tmp = (|| -> io::Result<()> {
-            let mut opts = OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let mut f = opts.open(&tmp_path)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                f.set_permissions(fs::Permissions::from_mode(0o600))?;
-            }
-            f.write_all(&candidate)?;
-            f.sync_all()?;
-            Ok(())
-        })();
-        if let Err(err) = write_tmp {
-            let _ = fs::remove_file(&tmp_path);
-            candidate.zeroize();
-            return Err(err);
-        }
-
-        let link_res = fs::hard_link(&tmp_path, key_path);
-        let _ = fs::remove_file(&tmp_path);
-
-        match link_res {
-            Ok(()) => Ok(candidate),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                candidate.zeroize();
-                Self::read_existing_master_key(key_path)
-            }
-            Err(_) => {
+        dst_path: &Path,
+        tmp_prefix: &str,
+        payload: &[u8],
+        allow_hard_link: bool,
+    ) -> io::Result<bool> {
+        if allow_hard_link {
+            let nonce = rand::rng().next_u64();
+            let tmp_path = vault_dir.join(format!(
+                "{tmp_prefix}.tmp.{}.{nonce:016x}",
+                std::process::id()
+            ));
+            let write_tmp = (|| -> io::Result<()> {
                 let mut opts = OpenOptions::new();
                 opts.write(true).create_new(true);
                 #[cfg(unix)]
@@ -357,35 +333,84 @@ impl SecretVault {
                     use std::os::unix::fs::OpenOptionsExt;
                     opts.mode(0o600);
                 }
-                match opts.open(key_path) {
-                    Ok(mut f) => {
-                        let direct_res = (|| -> io::Result<()> {
-                            #[cfg(unix)]
-                            {
-                                use std::os::unix::fs::PermissionsExt;
-                                f.set_permissions(fs::Permissions::from_mode(0o600))?;
-                            }
-                            f.write_all(&candidate)?;
-                            f.sync_all()?;
-                            Ok(())
-                        })();
-                        if let Err(err) = direct_res {
-                            drop(f);
-                            let _ = fs::remove_file(key_path);
-                            candidate.zeroize();
-                            return Err(err);
-                        }
-                        Ok(candidate)
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                        candidate.zeroize();
-                        Self::read_existing_master_key(key_path)
-                    }
-                    Err(e) => {
-                        candidate.zeroize();
-                        Err(e)
-                    }
+                let mut f = opts.open(&tmp_path)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    f.set_permissions(fs::Permissions::from_mode(0o600))?;
                 }
+                f.write_all(payload)?;
+                f.sync_all()?;
+                Ok(())
+            })();
+            if let Err(err) = write_tmp {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+
+            let link_res = fs::hard_link(&tmp_path, dst_path);
+            let _ = fs::remove_file(&tmp_path);
+
+            match link_res {
+                Ok(()) => return Ok(true),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
+                Err(_) => {
+                    // Fallback below for filesystems or sandboxes without hard-link support.
+                }
+            }
+        }
+
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(dst_path) {
+            Ok(mut f) => {
+                let direct_res = (|| -> io::Result<()> {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        f.set_permissions(fs::Permissions::from_mode(0o600))?;
+                    }
+                    f.write_all(payload)?;
+                    f.sync_all()?;
+                    Ok(())
+                })();
+                if let Err(err) = direct_res {
+                    drop(f);
+                    let _ = fs::remove_file(dst_path);
+                    return Err(err);
+                }
+                Ok(true)
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn publish_master_key_atomic(
+        vault_dir: &Path,
+        key_path: &Path,
+        mut candidate: [u8; 32],
+    ) -> io::Result<[u8; 32]> {
+        match Self::publish_file_no_overwrite(
+            vault_dir,
+            key_path,
+            MASTER_KEY_FILE,
+            &candidate,
+            Self::ALLOW_HARD_LINK_PUBLISH,
+        ) {
+            Ok(true) => Ok(candidate),
+            Ok(false) => {
+                candidate.zeroize();
+                Self::read_existing_master_key(key_path)
+            }
+            Err(err) => {
+                candidate.zeroize();
+                Err(err)
             }
         }
     }
@@ -434,81 +459,21 @@ impl SecretVault {
         mut candidate: [u8; 32],
         wrapper: &dyn VaultMasterKeyWrapper,
     ) -> io::Result<[u8; 32]> {
-        let nonce = rand::rng().next_u64();
-        let tmp_path = vault_dir.join(format!(
-            "{WRAPPED_MASTER_KEY_FILE}.tmp.{}.{nonce:016x}",
-            std::process::id()
-        ));
-        let write_tmp = (|| -> io::Result<()> {
-            let mut opts = OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let mut f = opts.open(&tmp_path)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                f.set_permissions(fs::Permissions::from_mode(0o600))?;
-            }
-            f.write_all(wrapped_blob)?;
-            f.sync_all()?;
-            Ok(())
-        })();
-        if let Err(err) = write_tmp {
-            let _ = fs::remove_file(&tmp_path);
-            candidate.zeroize();
-            return Err(err);
-        }
-
-        let link_res = fs::hard_link(&tmp_path, wrapped_path);
-        let _ = fs::remove_file(&tmp_path);
-
-        match link_res {
-            Ok(()) => Ok(candidate),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+        match Self::publish_file_no_overwrite(
+            vault_dir,
+            wrapped_path,
+            WRAPPED_MASTER_KEY_FILE,
+            wrapped_blob,
+            Self::ALLOW_HARD_LINK_PUBLISH,
+        ) {
+            Ok(true) => Ok(candidate),
+            Ok(false) => {
                 candidate.zeroize();
                 Self::read_and_unwrap_master_key(wrapped_path, wrapper)
             }
-            Err(_) => {
-                let mut opts = OpenOptions::new();
-                opts.write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    opts.mode(0o600);
-                }
-                match opts.open(wrapped_path) {
-                    Ok(mut f) => {
-                        let direct_res = (|| -> io::Result<()> {
-                            #[cfg(unix)]
-                            {
-                                use std::os::unix::fs::PermissionsExt;
-                                f.set_permissions(fs::Permissions::from_mode(0o600))?;
-                            }
-                            f.write_all(wrapped_blob)?;
-                            f.sync_all()?;
-                            Ok(())
-                        })();
-                        if let Err(err) = direct_res {
-                            drop(f);
-                            let _ = fs::remove_file(wrapped_path);
-                            candidate.zeroize();
-                            return Err(err);
-                        }
-                        Ok(candidate)
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                        candidate.zeroize();
-                        Self::read_and_unwrap_master_key(wrapped_path, wrapper)
-                    }
-                    Err(e) => {
-                        candidate.zeroize();
-                        Err(e)
-                    }
-                }
+            Err(err) => {
+                candidate.zeroize();
+                Err(err)
             }
         }
     }
@@ -1264,6 +1229,65 @@ mod tests {
             upgraded_vault.get_secret("sub:new").unwrap().as_deref(),
             Some("https://new.example/sub?token=after-migration")
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn publish_file_no_overwrite_direct_create_new_path_avoids_hard_link_and_preserves_winner() {
+        let dir = std::env::temp_dir().join(format!(
+            "rc-vault-direct-publish-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join(WRAPPED_MASTER_KEY_FILE);
+
+        let winning = b"winning-wrapped-master-key-blob";
+        let losing = b"losing-wrapped-master-key-blob!";
+
+        let published_first = SecretVault::publish_file_no_overwrite(
+            &dir,
+            &target,
+            WRAPPED_MASTER_KEY_FILE,
+            winning,
+            false,
+        )
+        .unwrap();
+        assert!(published_first, "first direct create_new publish must win");
+        assert_eq!(fs::read(&target).unwrap(), winning);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "direct published master key must be 0600");
+        }
+
+        let published_second = SecretVault::publish_file_no_overwrite(
+            &dir,
+            &target,
+            WRAPPED_MASTER_KEY_FILE,
+            losing,
+            false,
+        )
+        .unwrap();
+        assert!(
+            !published_second,
+            "second direct create_new publish must lose cleanly without overwriting"
+        );
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            winning,
+            "winning master key file must remain untouched"
+        );
+
+        // Verify zero temp files were left behind in vault_dir
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|entry| entry.file_name()))
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0], WRAPPED_MASTER_KEY_FILE);
 
         let _ = fs::remove_dir_all(&dir);
     }

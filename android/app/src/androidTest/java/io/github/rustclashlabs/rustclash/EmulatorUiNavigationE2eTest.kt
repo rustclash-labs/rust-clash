@@ -75,12 +75,20 @@ class EmulatorUiNavigationE2eTest {
             MainDestination.HOME to "01-home-return.png",
         )
 
+        val displayWidth = uiDevice.displayWidth.toFloat()
+        val displayHeight = uiDevice.displayHeight.toFloat()
         for ((destination, screenshotName) in tabSteps) {
             val tabMatcher = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab) and
                 hasText(destination.label)
-            composeRule.onNode(tabMatcher)
-                .assertIsDisplayed()
-                .performClick()
+            val tabNode = composeRule.onNode(tabMatcher).assertIsDisplayed()
+            val bounds = tabNode.fetchSemanticsNode().boundsInRoot
+            assertTrue(
+                "Tab ${destination.label} clipped/out-of-viewport under Edge-to-Edge: bounds=$bounds screen=${displayWidth}x$displayHeight",
+                bounds.left >= 0f && bounds.top >= 0f &&
+                    bounds.right <= displayWidth + 1f && bounds.bottom <= displayHeight + 1f &&
+                    bounds.width > 10f && bounds.height > 10f,
+            )
+            tabNode.performClick()
             composeRule.waitForIdle()
             Thread.sleep(350L)
             captureTabScreenshot(screenshotName)
