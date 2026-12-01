@@ -603,6 +603,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        DebugLogManager.installDebugStrictModeOnce()
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         val restoredPendingFiles = restorePendingFilePathsFromBundle(savedInstanceState)

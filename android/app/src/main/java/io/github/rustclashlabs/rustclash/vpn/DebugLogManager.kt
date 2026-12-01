@@ -15,6 +15,7 @@ import android.os.BatteryManager
 import android.os.Build
 import android.os.Debug
 import android.os.PowerManager
+import android.os.StrictMode
 import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -98,6 +99,7 @@ object DebugLogManager {
     val SLICE_INTERVAL_CHOICES = listOf(900L, 1800L, 3600L)
 
     private val crashHookInstalled = AtomicBoolean(false)
+    private val strictModeInstalled = AtomicBoolean(false)
     private val SAFE_TRIGGER_REGEX = Regex("[^a-z0-9_-]")
     private val EXIT_REASON_REGEX = Regex("""\breason=([^\s]+)""")
     private val EXIT_IMPORTANCE_REGEX = Regex("""\bimportance=(\d+)""")
@@ -198,6 +200,25 @@ object DebugLogManager {
                 )
             }
             previous?.uncaughtException(thread, throwable)
+        }
+    }
+
+    /**
+     * Installs log-only `StrictMode.VmPolicy` diagnostics in Debug builds (including Android
+     * emulator E2E runs) so unclosed `Closeable`/`CloseGuard` resources, leaked BroadcastReceivers,
+     * leaked Activities, and exposed `file://` URIs emit full allocation stack traces in logcat.
+     */
+    fun installDebugStrictModeOnce() {
+        if (!BuildConfig.DEBUG) return
+        if (!strictModeInstalled.compareAndSet(false, true)) return
+        runCatching {
+            val builder = StrictMode.VmPolicy.Builder()
+                .detectLeakedClosableObjects()
+                .detectLeakedRegistrationObjects()
+                .detectActivityLeaks()
+                .detectFileUriExposure()
+                .penaltyLog()
+            StrictMode.setVmPolicy(builder.build())
         }
     }
 

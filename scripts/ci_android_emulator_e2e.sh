@@ -62,6 +62,48 @@ adb logcat -d -v threadtime > "$OUT_DIR/logcat-full.txt" || true
 adb logcat -b crash -d -v threadtime > "$OUT_DIR/logcat-crash.txt" || true
 adb shell ip addr show > "$OUT_DIR/ip-addr.txt" 2>&1 || true
 
+# Verify 16 KB ELF LOAD segment alignment on native libraries (Android 15+ Play Store requirement).
+if command -v readelf >/dev/null 2>&1; then
+    echo "[emulator-e2e] Verifying 16 KB (0x4000) ELF LOAD segment alignment on libproxy_ffi.so..."
+    for so_file in \
+        "$ANDROID_DIR/app/src/main/jniLibs/arm64-v8a/libproxy_ffi.so" \
+        "$ANDROID_DIR/app/src/main/jniLibs/x86_64/libproxy_ffi.so"; do
+        if [[ -f "$so_file" ]]; then
+            if ! readelf -lW "$so_file" | python3 -c '
+import sys
+bad = []
+loads = 0
+for line in sys.stdin:
+    parts = line.split()
+    if parts and parts[0] == "LOAD":
+        loads += 1
+        align = int(parts[-1], 0)
+        if align < 16384:
+            bad.append(line.strip())
+if loads == 0:
+    print("ERROR: no ELF LOAD segments found", file=sys.stderr)
+    sys.exit(1)
+if bad:
+    for b in bad:
+        print(b, file=sys.stderr)
+    sys.exit(1)
+'; then
+                echo "[emulator-e2e] ERROR: $so_file failed 16 KB LOAD alignment check!" >&2
+                TEST_EXIT=1
+            else
+                echo "[emulator-e2e] OK: $(basename "$(dirname "$so_file")")/$(basename "$so_file") LOAD alignment >= 16 KB."
+            fi
+        fi
+    done
+fi
+
+# Run strict logcat & StrictMode audit gate (crashes, ANRs, SELinux denials, dead-thread Handlers, StrictMode leaks).
+AUDIT_EXIT=0
+python3 "$REPO_ROOT/scripts/audit_android_e2e_logcat.py" "$OUT_DIR" --package "$PKG" || AUDIT_EXIT=$?
+if [[ "$AUDIT_EXIT" -ne 0 ]]; then
+    TEST_EXIT=1
+fi
+
 ls -lh "$OUT_DIR" "$OUT_DIR/screenshots" || true
 
 if [[ -d "$ANDROID_DIR/app/build/reports/androidTests/connected" ]]; then

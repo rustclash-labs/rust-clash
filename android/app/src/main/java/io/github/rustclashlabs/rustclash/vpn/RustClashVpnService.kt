@@ -41,10 +41,12 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
+import java.lang.ref.WeakReference
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 internal fun isGlobalUnicastIpv6Address(addr: InetAddress?): Boolean {
     val v6 = addr as? Inet6Address ?: return false
@@ -279,6 +281,37 @@ class RustClashVpnService : VpnService() {
         private const val NOTIFICATION_ID = 19818
         internal const val NETWORK_CALLBACK_THREAD_NAME = "rc-net-cb"
 
+        /**
+         * Process-wide singleton `HandlerThread` (`rc-net-cb`) backing `ConnectivityManager`
+         * callbacks, matching AOSP's own `ConnectivityThread` lifecycle.
+         *
+         * Android's `ConnectivityService` dispatches `CallbackHandler` Binder messages
+         * asynchronously even after `unregisterNetworkCallback(cb)` returns; quitting a
+         * per-session or per-Service `HandlerThread` on VPN stop/`onDestroy()` triggers
+         * `MessageQueue` `IllegalStateException: sending message to a Handler on a dead thread`.
+         * Keeping a single process-scoped Looper alive eliminates dead-thread races and thread
+         * churn while `WeakReference<RustClashVpnService>` + `NetworkCallbackLifecycle` generation
+         * guards ensure destroyed Service instances remain immediately GC-eligible.
+         */
+        private val sharedNetworkCallbackThread: HandlerThread by lazy {
+            HandlerThread(NETWORK_CALLBACK_THREAD_NAME).apply { start() }
+        }
+
+        /**
+         * Process-local weak reference to the currently alive `RustClashVpnService` instance.
+         *
+         * Android's `system_server` (`Vpn.java`) holds an active `BIND_VPN_SERVICE` binding for as
+         * long as the TUN interface (`tun0`) is established, making plain `Context.stopService()` a
+         * no-op (deferring `onDestroy()` until unbind). When Android 12–15 background limits reject
+         * `Context.startService(ACTION_STOP_VPN)` (e.g., from `RustClashTileService`), invoking
+         * [requestStopInProcessIfAlive] tears down `tun_fd` directly so `system_server` unbinds and
+         * the VPN disconnects cleanly.
+         */
+        private val liveServiceInstance = AtomicReference<WeakReference<RustClashVpnService>?>(null)
+
+        internal fun requestStopInProcessIfAlive(): Boolean =
+            liveServiceInstance.get()?.get()?.requestStopInProcessFallback() == true
+
         private val nativeLifecycleLock = Any()
         private val statusSnapshotLock = Any()
         private val nextSessionToken = AtomicLong(0L)
@@ -492,13 +525,21 @@ class RustClashVpnService : VpnService() {
         internal fun safeRequestStopVpnInternal(
             startStopIntent: () -> Unit,
             stopServiceFallback: () -> Boolean,
+            inProcessStopFallback: () -> Boolean = { false },
         ): Boolean {
             val delivered = runSafeServiceCall(startStopIntent)
             if (delivered) {
                 return true
             }
-            // Android 12–15 background startService fallback: Context.stopService() is never
-            // subject to ForegroundServiceStartNotAllowedException / background start limits.
+            // Android 12–15 background startService fallback:
+            // 1. Prefer direct in-process Service teardown because `system_server` holds an active
+            //    `BIND_VPN_SERVICE` binding while `tun0` is established, causing plain
+            //    `Context.stopService()` to defer `onDestroy()` indefinitely.
+            val stoppedInProcess = runCatching { inProcessStopFallback() }.getOrDefault(false)
+            if (stoppedInProcess) {
+                return true
+            }
+            // 2. Fallback to `Context.stopService()` if no live in-process Service instance exists.
             val stoppedRunningService = runCatching { stopServiceFallback() }.getOrDefault(false)
             if (!stoppedRunningService && activeNativeSessionToken.get() == 0L) {
                 stateTracker.onStopped()
@@ -510,6 +551,7 @@ class RustClashVpnService : VpnService() {
             safeRequestStopVpnInternal(
                 startStopIntent = { context.startService(intent) },
                 stopServiceFallback = { context.stopService(intent) },
+                inProcessStopFallback = { requestStopInProcessIfAlive() },
             )
 
         fun formatBytesPerSec(bytes: Long): String =
@@ -608,10 +650,36 @@ class RustClashVpnService : VpnService() {
 
     override fun onCreate() {
         super.onCreate()
+        liveServiceInstance.set(WeakReference(this))
+        DebugLogManager.installDebugStrictModeOnce()
         DebugLogManager.installCrashBreadcrumbHook(applicationContext)
         ensureNotificationChannel()
         val pm = getSystemService(PowerManager::class.java)
         isScreenInteractive = pm?.isInteractive ?: true
+    }
+
+    internal fun requestStopInProcessFallback(): Boolean {
+        val stopEpoch: Long
+        val capturedCmdId: Int?
+        synchronized(notificationLock) {
+            if (lifecycleCoordinator.isDestroyed) {
+                return false
+            }
+            stopEpoch = lifecycleCoordinator.onStopRequested(0)
+            capturedCmdId = lifecycleCoordinator.lastDeliveredCommandId.takeIf { it > 0 }
+            stateTracker.onStopRequested()
+        }
+        RustClashTileService.requestTileSync(this)
+        serviceScope.launch {
+            sessionMutex.withLock {
+                stopVpnSessionInternal(
+                    revokedBySystem = false,
+                    expectedEpoch = stopEpoch,
+                    stopStartId = capturedCmdId,
+                )
+            }
+        }
+        return true
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -1085,70 +1153,81 @@ class RustClashVpnService : VpnService() {
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
             .build()
+        val serviceRef = WeakReference(this@RustClashVpnService)
         networkCallbackLifecycle.register(
-            createAndStartThread = {
-                HandlerThread(NETWORK_CALLBACK_THREAD_NAME).apply { start() }
-            },
+            createAndStartThread = { sharedNetworkCallbackThread },
             buildCallback = { registrationGen ->
                 object : ConnectivityManager.NetworkCallback() {
                     override fun onAvailable(network: Network) {
-                        if (!networkCallbackLifecycle.isGenerationActive(registrationGen)) return
-                        val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull() ?: return
-                        val lp = runCatching { cm.getLinkProperties(network) }.getOrNull()
-                        if (!networkCallbackLifecycle.isGenerationActive(registrationGen)) return
-                        applyCapabilitiesTransition(network, caps, lp, eventType = "NET_AVAILABLE")
+                        runCatching {
+                            val service = serviceRef.get() ?: return@runCatching
+                            if (!service.networkCallbackLifecycle.isGenerationActive(registrationGen)) return@runCatching
+                            val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull() ?: return@runCatching
+                            val lp = runCatching { cm.getLinkProperties(network) }.getOrNull()
+                            if (!service.networkCallbackLifecycle.isGenerationActive(registrationGen)) return@runCatching
+                            service.applyCapabilitiesTransition(network, caps, lp, eventType = "NET_AVAILABLE")
+                        }
                     }
 
                     override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-                        if (!networkCallbackLifecycle.isGenerationActive(registrationGen)) return
-                        val lp = runCatching { cm.getLinkProperties(network) }.getOrNull()
-                        if (!networkCallbackLifecycle.isGenerationActive(registrationGen)) return
-                        applyCapabilitiesTransition(network, caps, lp, eventType = "NET_CAPS")
+                        runCatching {
+                            val service = serviceRef.get() ?: return@runCatching
+                            if (!service.networkCallbackLifecycle.isGenerationActive(registrationGen)) return@runCatching
+                            val lp = runCatching { cm.getLinkProperties(network) }.getOrNull()
+                            if (!service.networkCallbackLifecycle.isGenerationActive(registrationGen)) return@runCatching
+                            service.applyCapabilitiesTransition(network, caps, lp, eventType = "NET_CAPS")
+                        }
                     }
 
                     override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-                        if (!networkCallbackLifecycle.isGenerationActive(registrationGen)) return
-                        val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull()
-                        if (!networkCallbackLifecycle.isGenerationActive(registrationGen)) return
-                        if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-                            return
-                        }
-                        if (caps != null) {
-                            livePhysicalNetworks[network.networkHandle] = network
-                        }
-                        val hasIpv6 = hasGlobalUnicastIpv6Link(linkProperties)
-                        val decision = underlyingNetworkTracker.onLinkPropertiesIpv6Changed(
-                            networkHandle = network.networkHandle,
-                            hasIpv6 = hasIpv6,
-                        )
-                        if (decision.notifyNative) {
-                            val transport = when {
-                                caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> "WIFI"
-                                caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true -> "CELLULAR"
-                                caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true -> "ETHERNET"
-                                else -> if (decision.isWifi) "WIFI" else "CELLULAR"
+                        runCatching {
+                            val service = serviceRef.get() ?: return@runCatching
+                            if (!service.networkCallbackLifecycle.isGenerationActive(registrationGen)) return@runCatching
+                            val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull()
+                            if (!service.networkCallbackLifecycle.isGenerationActive(registrationGen)) return@runCatching
+                            if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                                return@runCatching
                             }
-                            DebugLogManager.onNetworkLinkIpv6Changed(
-                                context = this@RustClashVpnService,
+                            if (caps != null) {
+                                service.livePhysicalNetworks[network.networkHandle] = network
+                            }
+                            val hasIpv6 = hasGlobalUnicastIpv6Link(linkProperties)
+                            val decision = service.underlyingNetworkTracker.onLinkPropertiesIpv6Changed(
                                 networkHandle = network.networkHandle,
-                                transportLabel = transport,
                                 hasIpv6 = hasIpv6,
-                                handoffTriggered = decision.triggerSessionRecovery,
                             )
+                            if (decision.notifyNative) {
+                                val transport = when {
+                                    caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> "WIFI"
+                                    caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true -> "CELLULAR"
+                                    caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true -> "ETHERNET"
+                                    else -> if (decision.isWifi) "WIFI" else "CELLULAR"
+                                }
+                                DebugLogManager.onNetworkLinkIpv6Changed(
+                                    context = service,
+                                    networkHandle = network.networkHandle,
+                                    transportLabel = transport,
+                                    hasIpv6 = hasIpv6,
+                                    handoffTriggered = decision.triggerSessionRecovery,
+                                )
+                            }
+                            service.applyNetworkDecision(networkForHandle = network, decision = decision)
                         }
-                        applyNetworkDecision(networkForHandle = network, decision = decision)
                     }
 
                     override fun onLost(network: Network) {
-                        if (!networkCallbackLifecycle.isGenerationActive(registrationGen)) return
-                        livePhysicalNetworks.remove(network.networkHandle)
-                        val decision = underlyingNetworkTracker.onUnderlyingLost(network.networkHandle)
-                        DebugLogManager.onNetworkLostObserved(
-                            networkHandle = network.networkHandle,
-                            lostActiveUnderlying = decision.triggerSessionRecovery,
-                            fallbackHandle = decision.effectiveHandle,
-                        )
-                        applyNetworkDecision(networkForHandle = null, decision = decision)
+                        runCatching {
+                            val service = serviceRef.get() ?: return@runCatching
+                            if (!service.networkCallbackLifecycle.isGenerationActive(registrationGen)) return@runCatching
+                            service.livePhysicalNetworks.remove(network.networkHandle)
+                            val decision = service.underlyingNetworkTracker.onUnderlyingLost(network.networkHandle)
+                            DebugLogManager.onNetworkLostObserved(
+                                networkHandle = network.networkHandle,
+                                lostActiveUnderlying = decision.triggerSessionRecovery,
+                                fallbackHandle = decision.effectiveHandle,
+                            )
+                            service.applyNetworkDecision(networkForHandle = null, decision = decision)
+                        }
                     }
                 }
             },
@@ -1165,8 +1244,9 @@ class RustClashVpnService : VpnService() {
             unregisterWithOs = { cb ->
                 cm.unregisterNetworkCallback(cb)
             },
-            quitThread = { thread ->
-                thread.quitSafely()
+            quitThread = {
+                // Intentionally keep process-wide `sharedNetworkCallbackThread` alive to absorb
+                // in-flight ConnectivityService Binder messages after unregisterNetworkCallback().
             },
         )
     }
@@ -1260,8 +1340,9 @@ class RustClashVpnService : VpnService() {
             unregisterWithOs = { cb ->
                 cm?.unregisterNetworkCallback(cb)
             },
-            quitThread = { thread ->
-                thread.quitSafely()
+            quitThread = {
+                // Intentionally keep process-wide `sharedNetworkCallbackThread` alive to absorb
+                // in-flight ConnectivityService Binder messages after unregisterNetworkCallback().
             },
         )
         livePhysicalNetworks.clear()
@@ -1453,6 +1534,10 @@ class RustClashVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        val currentRef = liveServiceInstance.get()
+        if (currentRef?.get() === this) {
+            liveServiceInstance.compareAndSet(currentRef, null)
+        }
         val isRevoked = lifecycleCoordinator.isRevokedForCurrentSession
         lifecycleCoordinator.onDestroy()
         telemetryJob?.cancel()

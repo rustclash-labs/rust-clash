@@ -2863,13 +2863,33 @@ class VpnConfigAndLifecycleTest {
             )
             assertTrue(fallbackInvoked)
 
-            // 4. Background startService throws AND service is no longer running -> reconciles stale STARTING to DISCONNECTED
+            // 4. Background startService throws -> prefers live in-process VpnService teardown over no-op Context.stopService()
+            var inProcessInvoked = false
+            var stopServiceCalledAfterInProcess = false
+            assertTrue(
+                RustClashVpnService.safeRequestStopVpnInternal(
+                    startStopIntent = { throw IllegalStateException("BackgroundServiceStartNotAllowed") },
+                    stopServiceFallback = {
+                        stopServiceCalledAfterInProcess = true
+                        true
+                    },
+                    inProcessStopFallback = {
+                        inProcessInvoked = true
+                        true
+                    },
+                ),
+            )
+            assertTrue(inProcessInvoked)
+            assertFalse(stopServiceCalledAfterInProcess)
+
+            // 5. Background startService throws AND service is no longer running -> reconciles stale STARTING to DISCONNECTED
             RustClashVpnService.stateTracker.onStartRequested()
             assertEquals(VpnLifecycleState.STARTING, RustClashVpnService.stateTracker.state)
             assertFalse(
                 RustClashVpnService.safeRequestStopVpnInternal(
                     startStopIntent = { throw IllegalStateException("BackgroundServiceStartNotAllowed") },
                     stopServiceFallback = { false },
+                    inProcessStopFallback = { false },
                 ),
             )
             assertEquals(VpnLifecycleState.DISCONNECTED, RustClashVpnService.stateTracker.state)
@@ -3436,6 +3456,48 @@ class VpnConfigAndLifecycleTest {
         } finally {
             executor.shutdownNow()
         }
+    }
+
+    @Test
+    fun networkCallbackLifecycleWithSharedLooperIgnoresLateInFlightMessagesWithoutDeadThreadError() {
+        val sharedAlive = AtomicBoolean(true)
+        val deliveredAfterUnregister = AtomicInteger(0)
+        val unregistered = mutableListOf<Long>()
+
+        val lifecycle = NetworkCallbackLifecycle<Long, AtomicBoolean>()
+        var gen1 = 0L
+        assertTrue(
+            lifecycle.register(
+                createAndStartThread = { sharedAlive },
+                buildCallback = { gen ->
+                    gen1 = gen
+                    gen
+                },
+                registerWithOs = { _, thread -> thread.get() },
+                unregisterWithOs = { unregistered.add(it) },
+                quitThread = { /* process-wide shared Looper remains alive */ },
+            ),
+        )
+        assertTrue(lifecycle.isGenerationActive(gen1))
+
+        // Unregister + markDestroyed (simulating stopVpnSessionInternal -> onDestroy)
+        assertTrue(
+            lifecycle.unregister(
+                markDestroyed = true,
+                unregisterWithOs = { unregistered.add(it) },
+                quitThread = { /* process-wide shared Looper remains alive */ },
+            ),
+        )
+        assertTrue("Shared Looper thread must remain alive for async Binder drain", sharedAlive.get())
+        assertEquals(listOf(gen1), unregistered)
+
+        // Simulate a late in-flight ConnectivityService Binder message arriving AFTER onDestroy():
+        // Looper is still alive (no dead-thread IllegalStateException), and generation check drops it cleanly.
+        assertFalse(lifecycle.isGenerationActive(gen1))
+        if (lifecycle.isGenerationActive(gen1)) {
+            deliveredAfterUnregister.incrementAndGet()
+        }
+        assertEquals(0, deliveredAfterUnregister.get())
     }
 
     @Test

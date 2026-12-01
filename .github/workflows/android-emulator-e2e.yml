@@ -22,8 +22,10 @@ on:
     paths:
       - "android/**"
       - "crates/proxy-ffi/**"
+      - "crates/proxy-core/src/platform/keystore.rs"
       - "scripts/build_android.sh"
       - "scripts/ci_android_emulator_e2e.sh"
+      - "scripts/audit_android_e2e_logcat.py"
       - ".github/workflows/android-emulator-e2e.yml"
 
 permissions:
