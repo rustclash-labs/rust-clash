@@ -12,8 +12,8 @@ android {
         applicationId = "io.github.rustclashlabs.rustclash"
         minSdk = 26
         targetSdk = 35
-        versionCode = 46
-        versionName = "0.5.17"
+        versionCode = 48
+        versionName = "0.5.19"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
