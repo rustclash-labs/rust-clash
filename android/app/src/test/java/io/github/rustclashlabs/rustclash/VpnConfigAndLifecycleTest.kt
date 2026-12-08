@@ -17,6 +17,7 @@ import io.github.rustclashlabs.rustclash.vpn.NativeBridge
 import io.github.rustclashlabs.rustclash.vpn.NativeLibraryLoader
 import io.github.rustclashlabs.rustclash.vpn.NetworkCallbackLifecycle
 import io.github.rustclashlabs.rustclash.vpn.NodeImportSupport
+import io.github.rustclashlabs.rustclash.vpn.POST_SLEEP_UNDERLYING_RESYNC_MIN_SCREEN_OFF_MS
 import io.github.rustclashlabs.rustclash.vpn.PerAppMode
 import io.github.rustclashlabs.rustclash.vpn.PerAppVpnPolicy
 import io.github.rustclashlabs.rustclash.vpn.RustClashVpnService
@@ -27,7 +28,10 @@ import io.github.rustclashlabs.rustclash.vpn.VpnRoutePlanner
 import io.github.rustclashlabs.rustclash.vpn.VpnServiceLifecycleCoordinator
 import io.github.rustclashlabs.rustclash.vpn.VpnSessionConfig
 import io.github.rustclashlabs.rustclash.vpn.VpnStateTracker
+import io.github.rustclashlabs.rustclash.vpn.WakeupPhysicalNetworkCandidate
 import io.github.rustclashlabs.rustclash.vpn.isGlobalUnicastIpv6Address
+import io.github.rustclashlabs.rustclash.vpn.selectBestWakeupPhysicalCandidate
+import io.github.rustclashlabs.rustclash.vpn.shouldResyncUnderlyingOnScreenWake
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -4183,5 +4187,177 @@ class VpnConfigAndLifecycleTest {
             ioDispatcher.close()
             tempDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun screenWakeUnderlyingResyncThresholdAndCandidateSelectionRanking() {
+        assertEquals(180_000L, POST_SLEEP_UNDERLYING_RESYNC_MIN_SCREEN_OFF_MS)
+
+        // 1. Short lock/unlock cycle (< 3m) with active handle -> skip extra Binder resync
+        assertFalse(
+            shouldResyncUnderlyingOnScreenWake(
+                lastScreenOffElapsedMs = 1_000_000L,
+                nowElapsedMs = 1_120_000L,
+                currentEffectiveHandle = 9163L,
+            ),
+        )
+        // Exact 3m boundary & 61m MagicOS lock-screen wake -> MUST resync
+        assertTrue(
+            shouldResyncUnderlyingOnScreenWake(
+                lastScreenOffElapsedMs = 1_000_000L,
+                nowElapsedMs = 1_180_000L,
+                currentEffectiveHandle = 9163L,
+            ),
+        )
+        assertTrue(
+            shouldResyncUnderlyingOnScreenWake(
+                lastScreenOffElapsedMs = 1_000_000L,
+                nowElapsedMs = 4_672_000L,
+                currentEffectiveHandle = 9163L,
+            ),
+        )
+        // Missing active handle (0L) -> MUST resync immediately regardless of sleep duration
+        assertTrue(
+            shouldResyncUnderlyingOnScreenWake(
+                lastScreenOffElapsedMs = 0L,
+                nowElapsedMs = 5_000L,
+                currentEffectiveHandle = 0L,
+            ),
+        )
+        // No prior screen-off timestamp or non-monotonic clock with active handle -> false
+        assertFalse(
+            shouldResyncUnderlyingOnScreenWake(
+                lastScreenOffElapsedMs = 0L,
+                nowElapsedMs = 500_000L,
+                currentEffectiveHandle = 9163L,
+            ),
+        )
+        assertFalse(
+            shouldResyncUnderlyingOnScreenWake(
+                lastScreenOffElapsedMs = 500_000L,
+                nowElapsedMs = 499_999L,
+                currentEffectiveHandle = 9163L,
+            ),
+        )
+
+        // 2. Candidate selection filters out VPN / zero-handle / non-internet links
+        assertNull(
+            selectBestWakeupPhysicalCandidate(
+                candidates = listOf(
+                    WakeupPhysicalNetworkCandidate(
+                        networkHandle = 0L,
+                        isVpnTransport = false,
+                        hasInternetCapability = true,
+                        isWifi = true,
+                        isCellular = false,
+                        isEthernet = false,
+                        isValidated = true,
+                        hasIpv6 = true,
+                    ),
+                    WakeupPhysicalNetworkCandidate(
+                        networkHandle = 500L,
+                        isVpnTransport = true,
+                        hasInternetCapability = true,
+                        isWifi = false,
+                        isCellular = false,
+                        isEthernet = false,
+                        isValidated = true,
+                        hasIpv6 = true,
+                    ),
+                    WakeupPhysicalNetworkCandidate(
+                        networkHandle = 600L,
+                        isVpnTransport = false,
+                        hasInternetCapability = false,
+                        isWifi = false,
+                        isCellular = true,
+                        isEthernet = false,
+                        isValidated = true,
+                        hasIpv6 = false,
+                    ),
+                ),
+                currentActiveHandle = 0L,
+            ),
+        )
+
+        // 3. Validated Cellular beats unvalidated Wi-Fi; validated Wi-Fi beats validated Cellular
+        //    even when Cellular is listed first in cm.allNetworks (protecting singleBestMatchingMode)
+        val validatedCell = WakeupPhysicalNetworkCandidate(
+            networkHandle = 101L,
+            isVpnTransport = false,
+            hasInternetCapability = true,
+            isWifi = false,
+            isCellular = true,
+            isEthernet = false,
+            isValidated = true,
+            hasIpv6 = true,
+        )
+        val unvalidatedWifi = WakeupPhysicalNetworkCandidate(
+            networkHandle = 202L,
+            isVpnTransport = false,
+            hasInternetCapability = true,
+            isWifi = true,
+            isCellular = false,
+            isEthernet = false,
+            isValidated = false,
+            hasIpv6 = false,
+        )
+        val validatedWifiA = WakeupPhysicalNetworkCandidate(
+            networkHandle = 303L,
+            isVpnTransport = false,
+            hasInternetCapability = true,
+            isWifi = true,
+            isCellular = false,
+            isEthernet = false,
+            isValidated = true,
+            hasIpv6 = true,
+        )
+        val validatedWifiB = WakeupPhysicalNetworkCandidate(
+            networkHandle = 404L,
+            isVpnTransport = false,
+            hasInternetCapability = true,
+            isWifi = true,
+            isCellular = false,
+            isEthernet = false,
+            isValidated = true,
+            hasIpv6 = true,
+        )
+        assertEquals(
+            101L,
+            selectBestWakeupPhysicalCandidate(
+                candidates = listOf(unvalidatedWifi, validatedCell),
+                currentActiveHandle = 202L,
+            )?.networkHandle,
+        )
+        assertEquals(
+            303L,
+            selectBestWakeupPhysicalCandidate(
+                candidates = listOf(validatedCell, validatedWifiA),
+                currentActiveHandle = 101L,
+            )?.networkHandle,
+        )
+        // Preserves currentActiveHandle (404L) on validation + transport priority tie
+        assertEquals(
+            404L,
+            selectBestWakeupPhysicalCandidate(
+                candidates = listOf(validatedWifiA, validatedWifiB),
+                currentActiveHandle = 404L,
+            )?.networkHandle,
+        )
+
+        // 4. UnderlyingNetworkTracker.currentActiveHandle tracks baseline, handoff, and loss
+        val tracker = UnderlyingNetworkTracker(singleBestMatchingMode = true)
+        assertEquals(0L, tracker.currentActiveHandle())
+        tracker.onUnderlyingCandidate(
+            networkHandle = 303L,
+            isVpnTransport = false,
+            isWifi = true,
+            isCellular = false,
+            isEthernet = false,
+            isValidated = true,
+            hasIpv6 = true,
+        )
+        assertEquals(303L, tracker.currentActiveHandle())
+        tracker.onUnderlyingLost(303L)
+        assertEquals(0L, tracker.currentActiveHandle())
     }
 }

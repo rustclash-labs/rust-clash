@@ -1759,4 +1759,154 @@ class DebugLogManagerTest {
         assertTrue(smallReport.contains("`157.255.174.129:7`"))
         assertFalse(smallReport.contains("reachability probes (`InetAddress.isReachable`, folded)"))
     }
+
+    @Test
+    fun evaluateSliceAnomaliesSuppressesFalseProxyFailDuringScreenOffSystemicFreezeAndRecordsWakeSync() {
+        val capturedAtMs = 1_765_163_176_658L
+        val sessionStartMs = capturedAtMs - 11_743_000L
+
+        fun buildSliceJson(directConns: Int, directFails: Int, proxyConns: Int, proxyFails: Int): String = """
+            {
+              "ok": true,
+              "vpnRunning": true,
+              "uptimeSecs": 11743,
+              "mode": "rule",
+              "effectiveOutbound": "po0-sh-nube-sg-lg",
+              "effectiveProtocol": "VLESS",
+              "dns": {
+                "total_queries": 391,
+                "upstream_queries": 45,
+                "upstream_errors": 0
+              },
+              "outboundStats": [
+                {
+                  "outbound": "DIRECT",
+                  "exitType": "Direct",
+                  "connections": $directConns,
+                  "failures": $directFails,
+                  "avgConnectMs": 33,
+                  "p50ConnectMs": 31,
+                  "p95ConnectMs": 95,
+                  "maxConnectMs": 122
+                },
+                {
+                  "outbound": "po0-sh-nube-sg-lg",
+                  "exitType": "VLESS",
+                  "connections": $proxyConns,
+                  "failures": $proxyFails,
+                  "avgConnectMs": 179,
+                  "p50ConnectMs": 247,
+                  "p95ConnectMs": 359,
+                  "maxConnectMs": 359
+                }
+              ]
+            }
+        """.trimIndent()
+
+        // 1. Exact MagicOS 61m screen-off UID firewall window (Slice 11):
+        //    DIRECT 124/234 fails (53%) + PROXY 5/10 fails (50%) while screenOff=3672s >= screenOn=231s -> suppressed!
+        val magicOsScreenOffSlice = DebugLogManager.evaluateSliceAnomalies(
+            trigger = "screen-on",
+            capturedAtMs = capturedAtMs,
+            sessionStartMs = sessionStartMs,
+            systemMeta = null,
+            nativeSnapshotRawJson = buildSliceJson(directConns = 234, directFails = 124, proxyConns = 10, proxyFails = 5),
+            crashBreadcrumb = null,
+            windowEvents = listOf(
+                MobileTimelineEvent(timestampMs = capturedAtMs - 3_672_000L, category = "SCREEN_OFF", detail = "interactive=false"),
+                MobileTimelineEvent(timestampMs = capturedAtMs - 50L, category = "SCREEN_ON", detail = "interactive=true"),
+            ),
+            screenOnMs = 231_000L,
+            screenOffMs = 3_672_000L,
+        )
+        assertNull(
+            "Systemic OS lock-screen UID firewall cutting both DIRECT (53%) and PROXY (50%) must not raise false PROXY_HIGH_FAIL_RATE",
+            magicOsScreenOffSlice,
+        )
+
+        // 2. Doze or active underlying NET_LOST window with systemic DIRECT failure (10/20 = 50%) -> also suppressed
+        val dozeSystemicCut = DebugLogManager.evaluateSliceAnomalies(
+            trigger = "periodic",
+            capturedAtMs = capturedAtMs,
+            sessionStartMs = sessionStartMs,
+            systemMeta = null,
+            nativeSnapshotRawJson = buildSliceJson(directConns = 20, directFails = 10, proxyConns = 6, proxyFails = 4),
+            crashBreadcrumb = null,
+            windowEvents = listOf(
+                MobileTimelineEvent(timestampMs = capturedAtMs - 300_000L, category = "DOZE_ENTER", detail = "doze=true interactive=false"),
+            ),
+            screenOnMs = 300_000L,
+            screenOffMs = 400_000L,
+        )
+        assertNull(dozeSystemicCut)
+
+        val netLostSystemicCut = DebugLogManager.evaluateSliceAnomalies(
+            trigger = "periodic",
+            capturedAtMs = capturedAtMs,
+            sessionStartMs = sessionStartMs,
+            systemMeta = null,
+            nativeSnapshotRawJson = buildSliceJson(directConns = 16, directFails = 8, proxyConns = 5, proxyFails = 4),
+            crashBreadcrumb = null,
+            windowEvents = listOf(
+                MobileTimelineEvent(
+                    timestampMs = capturedAtMs - 60_000L,
+                    category = "NET_LOST",
+                    detail = "handle=9163 activeUnderlyingLost=true fallbackHandle=0",
+                ),
+            ),
+            screenOnMs = 600_000L,
+            screenOffMs = 60_000L,
+        )
+        assertNull(netLostSystemicCut)
+
+        // 3. Genuine proxy outage during prolonged screen-off while DIRECT stays healthy (4/200 = 2% fails) -> MUST fire!
+        val genuineProxyOutageWhileAsleep = DebugLogManager.evaluateSliceAnomalies(
+            trigger = "screen-on",
+            capturedAtMs = capturedAtMs,
+            sessionStartMs = sessionStartMs,
+            systemMeta = null,
+            nativeSnapshotRawJson = buildSliceJson(directConns = 200, directFails = 4, proxyConns = 10, proxyFails = 5),
+            crashBreadcrumb = null,
+            windowEvents = emptyList(),
+            screenOnMs = 231_000L,
+            screenOffMs = 3_672_000L,
+        )
+        assertNotNull(genuineProxyOutageWhileAsleep)
+        assertEquals("PROXY_HIGH_FAIL_RATE", genuineProxyOutageWhileAsleep?.code)
+
+        // 4. Active screen-on usage without Doze / underlying link loss -> MUST still fire even if DIRECT also had errors
+        val activeScreenOnFailure = DebugLogManager.evaluateSliceAnomalies(
+            trigger = "periodic",
+            capturedAtMs = capturedAtMs,
+            sessionStartMs = sessionStartMs,
+            systemMeta = null,
+            nativeSnapshotRawJson = buildSliceJson(directConns = 20, directFails = 10, proxyConns = 10, proxyFails = 5),
+            crashBreadcrumb = null,
+            windowEvents = emptyList(),
+            screenOnMs = 840_000L,
+            screenOffMs = 60_000L,
+        )
+        assertNotNull(activeScreenOnFailure)
+        assertEquals("PROXY_HIGH_FAIL_RATE", activeScreenOnFailure?.code)
+
+        // 5. NET_WAKE_SYNC breadcrumb records screen-off duration & selected underlying physical link
+        DebugLogManager.resetTimelineStateForTest()
+        DebugLogManager.onPostSleepNetworkResynced(
+            screenOffDurationMs = 3_672_400L,
+            networkHandle = 916_337_590_285L,
+            isWifi = true,
+            isCellular = false,
+            isEthernet = false,
+            isValidated = true,
+            hasIpv6 = true,
+        )
+        val events = DebugLogManager.snapshotTimelineEventsForTest()
+        assertEquals(1, events.size)
+        assertEquals("NET_WAKE_SYNC", events[0].category)
+        assertTrue(events[0].detail.contains("sleepMs=3672400"))
+        assertTrue(events[0].detail.contains("handle=916337590285"))
+        assertTrue(events[0].detail.contains("transport=WIFI"))
+        assertTrue(events[0].detail.contains("validated=true"))
+        assertTrue(events[0].detail.contains("ipv6=true"))
+    }
 }

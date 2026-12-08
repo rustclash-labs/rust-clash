@@ -21,6 +21,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
+import android.os.SystemClock
 import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -204,6 +205,7 @@ internal class NetworkCallbackLifecycle<CB : Any, T : Any> {
 class RustClashVpnService : VpnService() {
     private val sessionMutex = Mutex()
     private val notificationLock = Any()
+    private val underlyingApplyLock = Any()
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var telemetryJob: Job? = null
     private var debugSliceJob: Job? = null
@@ -218,6 +220,9 @@ class RustClashVpnService : VpnService() {
 
     @Volatile
     private var isScreenInteractive: Boolean = true
+
+    @Volatile
+    private var lastScreenOffElapsedMs: Long = 0L
 
     @Volatile
     private var engineRunningNative: Boolean = false
@@ -800,6 +805,7 @@ class RustClashVpnService : VpnService() {
         val priorToken = instanceSessionToken.getAndSet(0L)
         activeSessionEpoch = 0L
         engineRunningNative = false
+        lastScreenOffElapsedMs = 0L
         cancelAndJoinTelemetryJob()
         debugSliceJob?.cancel()
         debugSliceJob = null
@@ -991,6 +997,7 @@ class RustClashVpnService : VpnService() {
 
             val pm = getSystemService(PowerManager::class.java)
             isScreenInteractive = pm?.isInteractive ?: true
+            lastScreenOffElapsedMs = if (isScreenInteractive) 0L else SystemClock.elapsedRealtime()
             runCatching { NativeBridge.nativeSetLowPowerMode(!isScreenInteractive) }
             DebugLogManager.onVpnSessionStarted(
                 context = this,
@@ -1023,6 +1030,7 @@ class RustClashVpnService : VpnService() {
             unregisterNetworkHandoffObserver()
             unregisterScreenStateObserver()
             livePhysicalNetworks.clear()
+            lastScreenOffElapsedMs = 0L
             val tok = instanceSessionToken.getAndSet(0L)
             activeSessionEpoch = 0L
             engineRunningNative = false
@@ -1067,6 +1075,7 @@ class RustClashVpnService : VpnService() {
                 when (intent?.action) {
                     Intent.ACTION_SCREEN_OFF -> {
                         isScreenInteractive = false
+                        lastScreenOffElapsedMs = SystemClock.elapsedRealtime()
                         DebugLogManager.onScreenInteractiveChanged(false)
                         if (NativeBridge.isLoadedFast) {
                             serviceScope.launch {
@@ -1079,12 +1088,22 @@ class RustClashVpnService : VpnService() {
                         debugSliceJob = null
                     }
                     Intent.ACTION_SCREEN_ON -> {
+                        val wakeElapsedMs = SystemClock.elapsedRealtime()
+                        val priorOffElapsedMs = lastScreenOffElapsedMs
+                        lastScreenOffElapsedMs = 0L
                         isScreenInteractive = true
                         DebugLogManager.onScreenInteractiveChanged(true)
-                        if (NativeBridge.isLoadedFast) {
-                            serviceScope.launch {
-                                runCatching { NativeBridge.nativeSetLowPowerMode(!isScreenInteractive) }
-                            }
+                        val expectedToken = instanceSessionToken.get()
+                        val activeHandleAtWake = underlyingNetworkTracker.currentActiveHandle()
+                        val shouldResyncUnderlying = shouldResyncUnderlyingOnScreenWake(
+                            lastScreenOffElapsedMs = priorOffElapsedMs,
+                            nowElapsedMs = wakeElapsedMs,
+                            currentEffectiveHandle = activeHandleAtWake,
+                        )
+                        val screenOffDurationMs = if (priorOffElapsedMs > 0L && wakeElapsedMs >= priorOffElapsedMs) {
+                            wakeElapsedMs - priorOffElapsedMs
+                        } else {
+                            0L
                         }
                         if (!lifecycleCoordinator.isDestroyed &&
                             !lifecycleCoordinator.isRevokedForCurrentSession &&
@@ -1093,13 +1112,29 @@ class RustClashVpnService : VpnService() {
                             startNotificationTicker()
                             startDebugSliceTicker()
                         }
-                        if (stateTracker.state != VpnLifecycleState.RECONNECTING &&
-                            DebugLogManager.isEnabled(this@RustClashVpnService)
-                        ) {
-                            val intervalMs = DebugLogManager.getSliceIntervalSecs(this@RustClashVpnService) * 1000L
-                            if (DebugLogManager.currentWindowAgeMs() >= intervalMs) {
-                                serviceScope.launch {
-                                    if (stateTracker.state != VpnLifecycleState.RECONNECTING) {
+                        val shouldCaptureOverdueSlice =
+                            stateTracker.state != VpnLifecycleState.RECONNECTING &&
+                                DebugLogManager.isEnabled(this@RustClashVpnService) &&
+                                DebugLogManager.currentWindowAgeMs() >=
+                                DebugLogManager.getSliceIntervalSecs(this@RustClashVpnService) * 1000L
+                        if (NativeBridge.isLoadedFast || shouldResyncUnderlying || shouldCaptureOverdueSlice) {
+                            serviceScope.launch {
+                                if (NativeBridge.isLoadedFast) {
+                                    runCatching { NativeBridge.nativeSetLowPowerMode(!isScreenInteractive) }
+                                }
+                                if (shouldResyncUnderlying && expectedToken != 0L) {
+                                    resyncUnderlyingNetworkAfterScreenWake(
+                                        expectedToken = expectedToken,
+                                        screenOffDurationMs = screenOffDurationMs,
+                                    )
+                                }
+                                if (shouldCaptureOverdueSlice &&
+                                    stateTracker.state != VpnLifecycleState.RECONNECTING &&
+                                    DebugLogManager.isEnabled(this@RustClashVpnService)
+                                ) {
+                                    val intervalMs =
+                                        DebugLogManager.getSliceIntervalSecs(this@RustClashVpnService) * 1000L
+                                    if (DebugLogManager.currentWindowAgeMs() >= intervalMs) {
                                         runCatching {
                                             DebugLogManager.captureSlice(
                                                 context = this@RustClashVpnService,
@@ -1134,6 +1169,173 @@ class RustClashVpnService : VpnService() {
                 ContextCompat.RECEIVER_NOT_EXPORTED,
             )
             screenStateReceiver = receiver
+        }
+    }
+
+    /**
+     * Re-evaluates live physical `NOT_VPN` networks on `ACTION_SCREEN_ON` after prolonged sleep
+     * (`>= 3 min`, e.g. Doze or Honor MagicOS 30m background UID network cut) or when no active
+     * underlying handle is bound:
+     * 1. Prunes stale `livePhysicalNetworks` entries whose OS link vanished while frozen.
+     * 2. Ranks all live physical `NOT_VPN` links and reconciles `UnderlyingNetworkTracker` + Rust.
+     * 3. Calls `ConnectivityManager.reportNetworkConnectivity(..., true)` to break Android
+     *    `NetworkMonitor` out of multi-minute validation backoff if screen-off probes failed.
+     * 4. Pulses `setUnderlyingNetworks(null)` -> `setUnderlyingNetworks([targetNet])` atomically
+     *    under [underlyingApplyLock] so `ConnectivityService` re-propagates VPN capabilities and
+     *    wakes client apps (such as Telegram stuck in `WaitingForNetwork`) without dropping `tun0`.
+     */
+    private fun resyncUnderlyingNetworkAfterScreenWake(
+        expectedToken: Long,
+        screenOffDurationMs: Long,
+    ) {
+        if (expectedToken == 0L ||
+            instanceSessionToken.get() != expectedToken ||
+            activeNativeSessionToken.get() != expectedToken ||
+            lifecycleCoordinator.isDestroyed ||
+            lifecycleCoordinator.isRevokedForCurrentSession ||
+            !isSessionRunningOrReconnecting()
+        ) {
+            return
+        }
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+
+        // 1. Prune any cached physical handles that vanished silently while callbacks were frozen.
+        for ((handle, net) in livePhysicalNetworks.entries.toList()) {
+            val caps = runCatching { cm.getNetworkCapabilities(net) }.getOrNull()
+            if (caps == null) {
+                livePhysicalNetworks.remove(handle, net)
+                val lostDecision = underlyingNetworkTracker.onUnderlyingLost(handle)
+                if (lostDecision.updateUnderlyingNetworks ||
+                    lostDecision.notifyNative ||
+                    lostDecision.triggerSessionRecovery
+                ) {
+                    DebugLogManager.onNetworkLostObserved(
+                        networkHandle = handle,
+                        lostActiveUnderlying = lostDecision.triggerSessionRecovery,
+                        fallbackHandle = lostDecision.effectiveHandle,
+                    )
+                    applyNetworkDecision(networkForHandle = null, decision = lostDecision)
+                }
+            }
+        }
+
+        // 2. Discover all currently live networks (including active VPN handle for NetworkMonitor wakeup).
+        val poolByHandle = LinkedHashMap<Long, Network>()
+        for ((h, n) in livePhysicalNetworks) {
+            if (h != 0L) {
+                poolByHandle[h] = n
+            }
+        }
+        @Suppress("DEPRECATION")
+        val osAllNetworks = runCatching { cm.allNetworks.toList() }.getOrDefault(emptyList())
+        for (n in osAllNetworks) {
+            val h = n.networkHandle
+            if (h != 0L) {
+                poolByHandle.putIfAbsent(h, n)
+            }
+        }
+        val activeDefault = runCatching { cm.activeNetwork }.getOrNull()
+        if (activeDefault != null && activeDefault.networkHandle != 0L) {
+            poolByHandle.putIfAbsent(activeDefault.networkHandle, activeDefault)
+        }
+
+        var vpnNetwork: Network? = null
+        val capsByHandle = HashMap<Long, NetworkCapabilities>(poolByHandle.size)
+        val lpByHandle = HashMap<Long, LinkProperties?>(poolByHandle.size)
+        val candidates = ArrayList<WakeupPhysicalNetworkCandidate>(poolByHandle.size)
+
+        for ((handle, net) in poolByHandle) {
+            val caps = runCatching { cm.getNetworkCapabilities(net) }.getOrNull() ?: continue
+            val isVpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+            if (isVpn) {
+                vpnNetwork = net
+                continue
+            }
+            val hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            if (hasInternet) {
+                livePhysicalNetworks[handle] = net
+            }
+            val lp = runCatching { cm.getLinkProperties(net) }.getOrNull()
+            capsByHandle[handle] = caps
+            lpByHandle[handle] = lp
+            val hasIpv6 = if (lp != null) {
+                hasGlobalUnicastIpv6Link(lp)
+            } else {
+                underlyingNetworkTracker.knownHasIpv6(handle) ?: false
+            }
+            candidates.add(
+                WakeupPhysicalNetworkCandidate(
+                    networkHandle = handle,
+                    isVpnTransport = false,
+                    hasInternetCapability = hasInternet,
+                    isWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
+                    isCellular = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR),
+                    isEthernet = caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET),
+                    isValidated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+                    hasIpv6 = hasIpv6,
+                ),
+            )
+        }
+
+        val best = selectBestWakeupPhysicalCandidate(
+            candidates = candidates,
+            currentActiveHandle = underlyingNetworkTracker.currentActiveHandle(),
+        ) ?: return
+        val targetNet = poolByHandle[best.networkHandle] ?: return
+        val targetCaps = capsByHandle[best.networkHandle] ?: return
+        val targetLp = lpByHandle[best.networkHandle]
+
+        if (instanceSessionToken.get() != expectedToken ||
+            activeNativeSessionToken.get() != expectedToken ||
+            lifecycleCoordinator.isDestroyed ||
+            lifecycleCoordinator.isRevokedForCurrentSession ||
+            !isSessionRunningOrReconnecting()
+        ) {
+            return
+        }
+
+        // 3. Reconcile tracker & Rust state first in case physical handle/transport/IPv6 changed while asleep.
+        applyCapabilitiesTransition(
+            network = targetNet,
+            caps = targetCaps,
+            lp = targetLp,
+            eventType = "NET_CAPS",
+        )
+
+        // 4. Wake Android NetworkMonitor out of exponential backoff if screen-off probes failed.
+        runCatching { cm.reportNetworkConnectivity(targetNet, true) }
+        if (vpnNetwork != null) {
+            runCatching { cm.reportNetworkConnectivity(vpnNetwork, true) }
+        }
+
+        // 5. Losslessly pulse `null` (system default physical network) -> `[targetNet]` so
+        //    ConnectivityService observes a concrete underlying-network update and refreshes `tun0`
+        //    capabilities/broadcasts without ever marking the VPN disconnected (`emptyArray()`).
+        var pulsed = false
+        synchronized(underlyingApplyLock) {
+            if (instanceSessionToken.get() == expectedToken &&
+                activeNativeSessionToken.get() == expectedToken &&
+                !lifecycleCoordinator.isDestroyed &&
+                !lifecycleCoordinator.isRevokedForCurrentSession &&
+                isSessionRunningOrReconnecting() &&
+                underlyingNetworkTracker.currentActiveHandle() == best.networkHandle
+            ) {
+                runCatching { setUnderlyingNetworks(null) }
+                runCatching { setUnderlyingNetworks(arrayOf(targetNet)) }
+                pulsed = true
+            }
+        }
+
+        if (pulsed) {
+            DebugLogManager.onPostSleepNetworkResynced(
+                screenOffDurationMs = screenOffDurationMs,
+                networkHandle = best.networkHandle,
+                isWifi = best.isWifi,
+                isCellular = best.isCellular,
+                isEthernet = best.isEthernet,
+                isValidated = best.isValidated,
+                hasIpv6 = best.hasIpv6,
+            )
         }
     }
 
@@ -1300,13 +1502,21 @@ class RustClashVpnService : VpnService() {
         decision: NetworkTransitionDecision,
     ) {
         if (decision.updateUnderlyingNetworks) {
-            if (decision.effectiveHandle == 0L) {
-                runCatching { setUnderlyingNetworks(emptyArray()) }
-            } else {
-                val resolvedNet = livePhysicalNetworks[decision.effectiveHandle]
-                    ?: networkForHandle?.takeIf { it.networkHandle == decision.effectiveHandle }
-                if (resolvedNet != null) {
-                    runCatching { setUnderlyingNetworks(arrayOf(resolvedNet)) }
+            synchronized(underlyingApplyLock) {
+                if (!lifecycleCoordinator.isDestroyed &&
+                    !lifecycleCoordinator.isRevokedForCurrentSession &&
+                    instanceSessionToken.get() != 0L &&
+                    underlyingNetworkTracker.currentActiveHandle() == decision.effectiveHandle
+                ) {
+                    if (decision.effectiveHandle == 0L) {
+                        runCatching { setUnderlyingNetworks(emptyArray()) }
+                    } else {
+                        val resolvedNet = livePhysicalNetworks[decision.effectiveHandle]
+                            ?: networkForHandle?.takeIf { it.networkHandle == decision.effectiveHandle }
+                        if (resolvedNet != null) {
+                            runCatching { setUnderlyingNetworks(arrayOf(resolvedNet)) }
+                        }
+                    }
                 }
             }
         }
@@ -1546,6 +1756,7 @@ class RustClashVpnService : VpnService() {
         debugSliceJob = null
         unregisterNetworkHandoffObserver(markDestroyed = true)
         unregisterScreenStateObserver()
+        lastScreenOffElapsedMs = 0L
         underlyingNetworkTracker.reset()
         livePhysicalNetworks.clear()
         val tokenToStop = instanceSessionToken.getAndSet(0L)
@@ -1610,6 +1821,7 @@ class RustClashVpnService : VpnService() {
         debugSliceJob = null
         unregisterNetworkHandoffObserver()
         unregisterScreenStateObserver()
+        lastScreenOffElapsedMs = 0L
         underlyingNetworkTracker.reset()
         livePhysicalNetworks.clear()
 
