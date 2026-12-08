@@ -7,10 +7,10 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to publish (e.g. v0.5.19)"
+        description: "Release tag to publish (e.g. v0.5.20)"
         required: true
         type: string
-        default: "v0.5.19"
+        default: "v0.5.20"
       target_platforms:
         description: "Platforms to build & publish (saves private-repo Actions minutes)"
         required: false

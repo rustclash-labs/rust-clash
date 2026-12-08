@@ -694,6 +694,9 @@ class UnderlyingNetworkTracker(
         return false
     }
 
+    @Synchronized
+    fun currentActiveHandle(): Long = activeHandle
+
     private fun currentNoOpDecision(): NetworkTransitionDecision = NetworkTransitionDecision(
         updateUnderlyingNetworks = false,
         triggerSessionRecovery = false,
@@ -703,6 +706,93 @@ class UnderlyingNetworkTracker(
         hasIpv6 = if (activeHandle == 0L) false else activeHasIpv6,
         syncInitialBaselineToNative = false,
     )
+}
+
+internal const val POST_SLEEP_UNDERLYING_RESYNC_MIN_SCREEN_OFF_MS: Long = 180_000L
+
+internal data class WakeupPhysicalNetworkCandidate(
+    val networkHandle: Long,
+    val isVpnTransport: Boolean,
+    val hasInternetCapability: Boolean,
+    val isWifi: Boolean,
+    val isCellular: Boolean,
+    val isEthernet: Boolean,
+    val isValidated: Boolean,
+    val hasIpv6: Boolean,
+) {
+    val transportPriority: Int
+        get() = when {
+            isEthernet -> 3
+            isWifi -> 2
+            isCellular -> 1
+            else -> 0
+        }
+}
+
+/**
+ * Decides whether `ACTION_SCREEN_ON` should actively re-query physical `NOT_VPN` networks, wake
+ * Android's `NetworkMonitor`, and pulse `VpnService.setUnderlyingNetworks(null -> [bestNet])` so
+ * OEM-frozen apps (such as Telegram stuck in `WaitingForNetwork` after MagicOS/Doze 30m UID cuts)
+ * receive fresh `ConnectivityService` state without needing a manual VPN restart.
+ *
+ * Short everyday lock/unlock cycles (`< 3 min`) while an active underlying handle is present skip
+ * extra Binder work; any `>= 3 min` sleep or missing active handle (`0L`) triggers resync.
+ */
+internal fun shouldResyncUnderlyingOnScreenWake(
+    lastScreenOffElapsedMs: Long,
+    nowElapsedMs: Long,
+    currentEffectiveHandle: Long,
+    minScreenOffDurationMs: Long = POST_SLEEP_UNDERLYING_RESYNC_MIN_SCREEN_OFF_MS,
+): Boolean {
+    if (currentEffectiveHandle == 0L) {
+        return true
+    }
+    if (lastScreenOffElapsedMs <= 0L || nowElapsedMs < lastScreenOffElapsedMs) {
+        return false
+    }
+    return (nowElapsedMs - lastScreenOffElapsedMs) >= minScreenOffDurationMs
+}
+
+/**
+ * Deterministically picks the single highest-priority live physical `NOT_VPN` network on wakeup
+ * (validated > unvalidated, Ethernet > Wi-Fi > Cellular > Other, preserving [currentActiveHandle]
+ * on ties) so `singleBestMatchingMode` (`API 31+`) is never clobbered by lower-priority links.
+ */
+internal fun selectBestWakeupPhysicalCandidate(
+    candidates: Iterable<WakeupPhysicalNetworkCandidate>,
+    currentActiveHandle: Long,
+): WakeupPhysicalNetworkCandidate? {
+    var best: WakeupPhysicalNetworkCandidate? = null
+    for (entry in candidates) {
+        if (entry.networkHandle == 0L || entry.isVpnTransport || !entry.hasInternetCapability) {
+            continue
+        }
+        val incumbent = best
+        if (incumbent == null || isHigherWakeupPriority(entry, incumbent, currentActiveHandle)) {
+            best = entry
+        }
+    }
+    return best
+}
+
+private fun isHigherWakeupPriority(
+    challenger: WakeupPhysicalNetworkCandidate,
+    incumbent: WakeupPhysicalNetworkCandidate,
+    currentActiveHandle: Long,
+): Boolean {
+    if (challenger.isValidated != incumbent.isValidated) {
+        return challenger.isValidated
+    }
+    if (challenger.transportPriority != incumbent.transportPriority) {
+        return challenger.transportPriority > incumbent.transportPriority
+    }
+    if (incumbent.networkHandle == currentActiveHandle) {
+        return false
+    }
+    if (challenger.networkHandle == currentActiveHandle) {
+        return true
+    }
+    return false
 }
 
 /**

@@ -411,6 +411,27 @@ object DebugLogManager {
         }
     }
 
+    fun onPostSleepNetworkResynced(
+        screenOffDurationMs: Long,
+        networkHandle: Long,
+        isWifi: Boolean,
+        isCellular: Boolean,
+        isEthernet: Boolean,
+        isValidated: Boolean,
+        hasIpv6: Boolean,
+    ) {
+        val transport = when {
+            isWifi -> "WIFI"
+            isCellular -> "CELLULAR"
+            isEthernet -> "ETHERNET"
+            else -> "OTHER"
+        }
+        recordEvent(
+            "NET_WAKE_SYNC",
+            "sleepMs=$screenOffDurationMs handle=$networkHandle transport=$transport validated=$isValidated ipv6=$hasIpv6",
+        )
+    }
+
     fun recordEvent(category: String, detail: String) {
         val now = System.currentTimeMillis()
         synchronized(lock) {
@@ -688,6 +709,8 @@ object DebugLogManager {
         crashBreadcrumb: String?,
         windowEvents: List<MobileTimelineEvent> = emptyList(),
         recentProcessExitsOverride: List<String>? = null,
+        screenOnMs: Long = 0L,
+        screenOffMs: Long = 0L,
     ): DebugAnomalyAlertUi? {
         // 1. Uncaught JVM crash breadcrumb
         if (!crashBreadcrumb.isNullOrBlank()) {
@@ -789,33 +812,60 @@ object DebugLogManager {
         val outArr = nativeObj?.optJSONArray("outboundStats")
         val timeWindowBucket = capturedAtMs / 1_800_000L
         if (outArr != null) {
+            // Detect OEM lock-screen background UID network cuts (e.g. Honor MagicOS PowerGenie/iAware
+            // 30m screen-off firewall, Doze, or physical underlying link loss) where DIRECT fails
+            // systemically alongside PROXY, avoiding false alarms blaming a healthy proxy node.
+            var directConns = 0L
+            var directFails = 0L
             for (i in 0 until outArr.length()) {
                 val o = outArr.optJSONObject(i) ?: continue
                 val rawName = o.optString("outbound", "").trim()
                 val exitType = o.optString("exitType", "").trim().uppercase(Locale.ROOT)
-                if (rawName.isEmpty() ||
-                    rawName.equals("DIRECT", ignoreCase = true) ||
-                    rawName.equals("REJECT", ignoreCase = true) ||
-                    exitType == "DIRECT" ||
-                    exitType == "REJECT"
-                ) {
-                    continue
+                if (rawName.equals("DIRECT", ignoreCase = true) || exitType == "DIRECT") {
+                    directConns += o.optLong("connections", 0L).coerceAtLeast(0L)
+                    directFails += o.optLong("failures", 0L).coerceAtLeast(0L)
                 }
-                val safeNode = NodeImportSupport.redactSecretsForUi(rawName)
-                val conns = o.optInt("connections", 0)
-                val fails = o.optInt("failures", 0)
-                val allFailed = conns >= 3 && fails == conns
-                val highFailRatio = fails >= 4 && conns >= 4 && (fails * 100) >= (conns * 35)
-                if (allFailed || highFailRatio) {
-                    val pct = if (conns > 0) (fails * 100) / conns else 100
-                    return DebugAnomalyAlertUi(
-                        id = "proxy_fail:$sessionBucket:$safeNode:$timeWindowBucket",
-                        detectedAtMs = capturedAtMs,
-                        severity = "warning",
-                        code = "PROXY_HIGH_FAIL_RATE",
-                        headlineZh = "代理节点出现异常断流",
-                        detailZh = "节点 $safeNode 近期连接失败 $fails/$conns 次 ($pct%)，点击一键导出脱敏日志排查。",
-                    )
+            }
+            val hasProlongedScreenOffOrLinkCut =
+                (screenOffMs >= 15L * 60_000L && screenOffMs >= screenOnMs) ||
+                    windowEvents.any { ev ->
+                        ev.category == "DOZE_ENTER" ||
+                            ev.category == "DOZE_EXIT" ||
+                            (ev.category == "NET_LOST" && ev.detail.contains("activeUnderlyingLost=true"))
+                    }
+            val directSystemicFailure =
+                directFails >= 8L && directConns >= 8L && (directFails * 100L) >= (directConns * 30L)
+            val suppressProxyFailForSystemicFreeze = hasProlongedScreenOffOrLinkCut && directSystemicFailure
+
+            if (!suppressProxyFailForSystemicFreeze) {
+                for (i in 0 until outArr.length()) {
+                    val o = outArr.optJSONObject(i) ?: continue
+                    val rawName = o.optString("outbound", "").trim()
+                    val exitType = o.optString("exitType", "").trim().uppercase(Locale.ROOT)
+                    if (rawName.isEmpty() ||
+                        rawName.equals("DIRECT", ignoreCase = true) ||
+                        rawName.equals("REJECT", ignoreCase = true) ||
+                        exitType == "DIRECT" ||
+                        exitType == "REJECT"
+                    ) {
+                        continue
+                    }
+                    val safeNode = NodeImportSupport.redactSecretsForUi(rawName)
+                    val conns = o.optInt("connections", 0)
+                    val fails = o.optInt("failures", 0)
+                    val allFailed = conns >= 3 && fails == conns
+                    val highFailRatio = fails >= 4 && conns >= 4 && (fails * 100) >= (conns * 35)
+                    if (allFailed || highFailRatio) {
+                        val pct = if (conns > 0) (fails * 100) / conns else 100
+                        return DebugAnomalyAlertUi(
+                            id = "proxy_fail:$sessionBucket:$safeNode:$timeWindowBucket",
+                            detectedAtMs = capturedAtMs,
+                            severity = "warning",
+                            code = "PROXY_HIGH_FAIL_RATE",
+                            headlineZh = "代理节点出现异常断流",
+                            detailZh = "节点 $safeNode 近期连接失败 $fails/$conns 次 ($pct%)，点击一键导出脱敏日志排查。",
+                        )
+                    }
                 }
             }
             for (i in 0 until outArr.length()) {
@@ -967,7 +1017,12 @@ object DebugLogManager {
         if (lastAutoAnomalyCaptureMs > 0L && now - lastAutoAnomalyCaptureMs < AUTO_ANOMALY_COOLDOWN_MS) {
             return null
         }
+        var liveScreenOnMs = 0L
+        var liveScreenOffMs = 0L
         val (winStart, sessStart, winEvents) = synchronized(lock) {
+            flushScreenDurationLocked(now)
+            liveScreenOnMs = screenOnAccumMs
+            liveScreenOffMs = screenOffAccumMs
             Triple(
                 windowStartMs,
                 sessionStartMs,
@@ -1000,6 +1055,8 @@ object DebugLogManager {
             nativeSnapshotRawJson = nativeJsonStr,
             crashBreadcrumb = crashBreadcrumb,
             windowEvents = winEvents,
+            screenOnMs = liveScreenOnMs,
+            screenOffMs = liveScreenOffMs,
         ) ?: return null
 
         if (isAnomalyDismissed(context, candidate.id) || getActiveAnomaly(context)?.id == candidate.id) {
@@ -1072,6 +1129,8 @@ object DebugLogManager {
                 nativeSnapshotRawJson = nativeJsonStr,
                 crashBreadcrumb = crashBreadcrumb,
                 windowEvents = windowSnap.events,
+                screenOnMs = windowSnap.screenOnMs,
+                screenOffMs = windowSnap.screenOffMs,
             )
         } else {
             null
