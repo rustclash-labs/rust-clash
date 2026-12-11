@@ -1027,10 +1027,11 @@ class DebugLogManagerTest {
         assertTrue(exitAlert.id.endsWith(":OTHER_OEM_KILL:imp125"))
         assertTrue(exitAlert.detailZh.contains("系统后台省电管控强杀"))
 
-        // 2b. Routine LMK / OEM reclaim of an idle cached UI process (`importance >= 400`) after VPN stop -> ignored
-        for (reason in listOf("LOW_MEMORY_LMK", "OTHER_OEM_KILL", "EXCESSIVE_RESOURCE")) {
+        // 2b. Routine LMK / OEM reclaims (including Honor iAwareF SIGKILL SIGNALED(9)) of an idle cached UI process
+        //     (`importance >= 400`) after VPN stop -> ignored
+        for (reason in listOf("LOW_MEMORY_LMK", "OTHER_OEM_KILL", "EXCESSIVE_RESOURCE", "SIGNALED(9)")) {
             val cachedReclaim = "[${DebugLogManager.formatTimestamp(nowMs - 90_000L)}] " +
-                "reason=$reason importance=400 pss=0KB rss=158300KB"
+                "reason=$reason importance=400 pss=0KB rss=158300KB desc=iAwareF[LowMemQuick](cch-act) -1ms"
             assertNull(
                 DebugLogManager.evaluateSliceAnomalies(
                     trigger = "startup-check",
@@ -1044,7 +1045,8 @@ class DebugLogManagerTest {
             )
         }
 
-        // 2c. Foreground VPN service LMK (`importance=125`) and cached-state real crashes (`NATIVE_CRASH importance=400`) MUST still alert
+        // 2c. Foreground VPN service LMK / SIGKILL (`importance=125`) and cached-state real crashes
+        //     (`NATIVE_CRASH` or `SIGNALED(11)` SIGSEGV at `importance=400`) MUST still alert
         val fgServiceLmk = "[${DebugLogManager.formatTimestamp(nowMs - 60_000L)}] " +
             "reason=LOW_MEMORY_LMK importance=125 pss=62000KB rss=162000KB"
         val fgLmkAlert = DebugLogManager.evaluateSliceAnomalies(
@@ -1060,6 +1062,21 @@ class DebugLogManagerTest {
         assertEquals("PROCESS_EXIT_ABNORMAL", fgLmkAlert!!.code)
         assertTrue(fgLmkAlert.id.endsWith(":LOW_MEMORY_LMK:imp125"))
 
+        val fgServiceSigkill = "[${DebugLogManager.formatTimestamp(nowMs - 55_000L)}] " +
+            "reason=SIGNALED(9) importance=125 pss=62000KB rss=162000KB desc=iAwareF[LowMemQuick](fg-svc)"
+        val fgSigkillAlert = DebugLogManager.evaluateSliceAnomalies(
+            trigger = "startup-check",
+            capturedAtMs = nowMs,
+            sessionStartMs = 0L,
+            systemMeta = null,
+            nativeSnapshotRawJson = null,
+            crashBreadcrumb = null,
+            recentProcessExitsOverride = listOf(fgServiceSigkill),
+        )
+        assertNotNull(fgSigkillAlert)
+        assertEquals("PROCESS_EXIT_ABNORMAL", fgSigkillAlert!!.code)
+        assertTrue(fgSigkillAlert.id.endsWith(":SIGNALED(9):imp125"))
+
         val cachedNativeCrash = "[${DebugLogManager.formatTimestamp(nowMs - 45_000L)}] " +
             "reason=NATIVE_CRASH importance=400 pss=24000KB rss=120000KB desc=SIGSEGV"
         val cachedCrashAlert = DebugLogManager.evaluateSliceAnomalies(
@@ -1074,6 +1091,21 @@ class DebugLogManagerTest {
         assertNotNull(cachedCrashAlert)
         assertEquals("PROCESS_EXIT_ABNORMAL", cachedCrashAlert!!.code)
         assertTrue(cachedCrashAlert.id.endsWith(":NATIVE_CRASH:imp400"))
+
+        val cachedSigsegv = "[${DebugLogManager.formatTimestamp(nowMs - 40_000L)}] " +
+            "reason=SIGNALED(11) importance=400 pss=24000KB rss=120000KB desc=SIGSEGV"
+        val cachedSigsegvAlert = DebugLogManager.evaluateSliceAnomalies(
+            trigger = "startup-check",
+            capturedAtMs = nowMs,
+            sessionStartMs = 0L,
+            systemMeta = null,
+            nativeSnapshotRawJson = null,
+            crashBreadcrumb = null,
+            recentProcessExitsOverride = listOf(cachedSigsegv),
+        )
+        assertNotNull(cachedSigsegvAlert)
+        assertEquals("PROCESS_EXIT_ABNORMAL", cachedSigsegvAlert!!.code)
+        assertTrue(cachedSigsegvAlert.id.endsWith(":SIGNALED(11):imp400"))
 
         // 3. Socket protect failure (critical)
         val protectFailJson = """
@@ -1765,7 +1797,13 @@ class DebugLogManagerTest {
         val capturedAtMs = 1_765_163_176_658L
         val sessionStartMs = capturedAtMs - 11_743_000L
 
-        fun buildSliceJson(directConns: Int, directFails: Int, proxyConns: Int, proxyFails: Int): String = """
+        fun buildSliceJson(
+            directConns: Int,
+            directFails: Int,
+            proxyConns: Int,
+            proxyFails: Int,
+            includeEpermLog: Boolean = false,
+        ): String = """
             {
               "ok": true,
               "vpnRunning": true,
@@ -1799,11 +1837,24 @@ class DebugLogManagerTest {
                   "p95ConnectMs": 359,
                   "maxConnectMs": 359
                 }
-              ]
+              ]${
+            if (includeEpermLog) {
+                """,
+              "engineLogs": [
+                {
+                  "timestampMs": ${capturedAtMs - 24_000L},
+                  "level": "warn",
+                  "payload": "[DIAG] weixin.qq.com:443 [GeoSite] -> DIRECT (DIRECT) failed: direct-nameserver DNS resolution failed for 'weixin.qq.com' (I/O error: Operation not permitted (os error 1))"
+                }
+              ]"""
+            } else {
+                ""
+            }
+        }
             }
         """.trimIndent()
 
-        // 1. Exact MagicOS 61m screen-off UID firewall window (Slice 11):
+        // 1. Exact MagicOS 61m screen-off UID firewall window (20261208 Slice 11):
         //    DIRECT 124/234 fails (53%) + PROXY 5/10 fails (50%) while screenOff=3672s >= screenOn=231s -> suppressed!
         val magicOsScreenOffSlice = DebugLogManager.evaluateSliceAnomalies(
             trigger = "screen-on",
@@ -1822,6 +1873,47 @@ class DebugLogManagerTest {
         assertNull(
             "Systemic OS lock-screen UID firewall cutting both DIRECT (53%) and PROXY (50%) must not raise false PROXY_HIGH_FAIL_RATE",
             magicOsScreenOffSlice,
+        )
+
+        // 1b. Exact 20261211 Slice 11 (92.5m screen-off with brief 79s mid-slice unlock diluting DIRECT fails to 23.8%):
+        //     DIRECT 104/437 (23.8%) + PROXY 17/46 (36.9%) -> suppressed even without EPERM log lines!
+        val dilutedMagicOsScreenOffSlice = DebugLogManager.evaluateSliceAnomalies(
+            trigger = "screen-on",
+            capturedAtMs = capturedAtMs,
+            sessionStartMs = sessionStartMs,
+            systemMeta = null,
+            nativeSnapshotRawJson = buildSliceJson(directConns = 437, directFails = 104, proxyConns = 46, proxyFails = 17),
+            crashBreadcrumb = null,
+            windowEvents = emptyList(),
+            screenOnMs = 79_000L,
+            screenOffMs = 5_549_000L,
+        )
+        assertNull(
+            "Mid-slice unlock diluting DIRECT systemic fail ratio to 23.8% during 98.7% screen-off window must still be suppressed",
+            dilutedMagicOsScreenOffSlice,
+        )
+
+        // 1c. Heavily diluted screen-off slice (DIRECT 20/400 = 5%) with explicit kernel UID firewall EPERM evidence -> suppressed!
+        val epermEvidenceScreenOffSlice = DebugLogManager.evaluateSliceAnomalies(
+            trigger = "screen-on",
+            capturedAtMs = capturedAtMs,
+            sessionStartMs = sessionStartMs,
+            systemMeta = null,
+            nativeSnapshotRawJson = buildSliceJson(
+                directConns = 400,
+                directFails = 20,
+                proxyConns = 10,
+                proxyFails = 6,
+                includeEpermLog = true,
+            ),
+            crashBreadcrumb = null,
+            windowEvents = emptyList(),
+            screenOnMs = 300_000L,
+            screenOffMs = 3_600_000L,
+        )
+        assertNull(
+            "Explicit kernel EPERM (Operation not permitted) during prolonged screen-off with DIRECT failures must suppress false proxy alert",
+            epermEvidenceScreenOffSlice,
         )
 
         // 2. Doze or active underlying NET_LOST window with systemic DIRECT failure (10/20 = 50%) -> also suppressed
@@ -1859,13 +1951,13 @@ class DebugLogManagerTest {
         )
         assertNull(netLostSystemicCut)
 
-        // 3. Genuine proxy outage during prolonged screen-off while DIRECT stays healthy (4/200 = 2% fails) -> MUST fire!
+        // 3. Genuine proxy outage during prolonged screen-off while DIRECT stays within normal baseline (12/200 = 6%, no EPERM) -> MUST fire!
         val genuineProxyOutageWhileAsleep = DebugLogManager.evaluateSliceAnomalies(
             trigger = "screen-on",
             capturedAtMs = capturedAtMs,
             sessionStartMs = sessionStartMs,
             systemMeta = null,
-            nativeSnapshotRawJson = buildSliceJson(directConns = 200, directFails = 4, proxyConns = 10, proxyFails = 5),
+            nativeSnapshotRawJson = buildSliceJson(directConns = 200, directFails = 12, proxyConns = 10, proxyFails = 5),
             crashBreadcrumb = null,
             windowEvents = emptyList(),
             screenOnMs = 231_000L,
@@ -1874,13 +1966,19 @@ class DebugLogManagerTest {
         assertNotNull(genuineProxyOutageWhileAsleep)
         assertEquals("PROXY_HIGH_FAIL_RATE", genuineProxyOutageWhileAsleep?.code)
 
-        // 4. Active screen-on usage without Doze / underlying link loss -> MUST still fire even if DIRECT also had errors
+        // 4. Active screen-on usage without Doze / underlying link loss -> MUST still fire even if DIRECT also had errors / EPERM
         val activeScreenOnFailure = DebugLogManager.evaluateSliceAnomalies(
             trigger = "periodic",
             capturedAtMs = capturedAtMs,
             sessionStartMs = sessionStartMs,
             systemMeta = null,
-            nativeSnapshotRawJson = buildSliceJson(directConns = 20, directFails = 10, proxyConns = 10, proxyFails = 5),
+            nativeSnapshotRawJson = buildSliceJson(
+                directConns = 20,
+                directFails = 10,
+                proxyConns = 10,
+                proxyFails = 5,
+                includeEpermLog = true,
+            ),
             crashBreadcrumb = null,
             windowEvents = emptyList(),
             screenOnMs = 840_000L,
