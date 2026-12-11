@@ -834,7 +834,8 @@ object DebugLogManager {
                             (ev.category == "NET_LOST" && ev.detail.contains("activeUnderlyingLost=true"))
                     }
             val directSystemicFailure =
-                directFails >= 8L && directConns >= 8L && (directFails * 100L) >= (directConns * 30L)
+                (directFails >= 8L && directConns >= 8L && (directFails * 100L) >= (directConns * 15L)) ||
+                    (directFails >= 5L && hasOsFirewallEpermEvidence(nativeObj))
             val suppressProxyFailForSystemicFreeze = hasProlongedScreenOffOrLinkCut && directSystemicFailure
 
             if (!suppressProxyFailForSystemicFreeze) {
@@ -920,6 +921,32 @@ object DebugLogManager {
         return null
     }
 
+    private fun hasOsFirewallEpermEvidence(nativeObj: JSONObject): Boolean {
+        val failedArr = nativeObj.optJSONArray("failedConnections")
+        if (failedArr != null) {
+            for (i in 0 until failedArr.length()) {
+                val err = failedArr.optJSONObject(i)?.optString("error").orEmpty()
+                if (err.contains("Operation not permitted", ignoreCase = true) ||
+                    err.contains("os error 1)", ignoreCase = true)
+                ) {
+                    return true
+                }
+            }
+        }
+        val logsArr = nativeObj.optJSONArray("engineLogs")
+        if (logsArr != null) {
+            for (i in 0 until logsArr.length()) {
+                val payload = logsArr.optJSONObject(i)?.optString("payload").orEmpty()
+                if (payload.contains("Operation not permitted", ignoreCase = true) ||
+                    payload.contains("os error 1)", ignoreCase = true)
+                ) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     private fun parseHistoricalExitAnomaly(
         recentExits: List<String>,
         capturedAtMs: Long,
@@ -949,10 +976,12 @@ object DebugLogManager {
 
         // Ignore routine Android LMK / OEM reclaims of an idle cached UI process (`importance >= 400`,
         // `IMPORTANCE_CACHED`) after the user has already stopped the foreground VPN service (`importance = 125`).
-        // Crashes and fatal signals (`ANR`, `JVM_CRASH`, `NATIVE_CRASH`, `SIGNALED`) are still reported at any importance.
+        // OEM memory daemons such as Honor `iAwareF[LowMemQuick](cch-act)` send `SIGKILL` (`SIGNALED(9)`) directly
+        // to cached idle processes; genuine crash signals (`SIGSEGV(11)`, `SIGABRT(6)`, `ANR`, `JVM_CRASH`,
+        // `NATIVE_CRASH`) are still reported at any importance, and `SIGNALED(9)` at `importance < 400` still alerts.
         val isCachedBackgroundReclaim = importance != null &&
             importance >= CACHED_PROCESS_IMPORTANCE_THRESHOLD &&
-            reason in setOf("LOW_MEMORY_LMK", "EXCESSIVE_RESOURCE", "OTHER_OEM_KILL")
+            reason in setOf("LOW_MEMORY_LMK", "EXCESSIVE_RESOURCE", "OTHER_OEM_KILL", "SIGNALED(9)")
         if (isCachedBackgroundReclaim) {
             return null
         }
