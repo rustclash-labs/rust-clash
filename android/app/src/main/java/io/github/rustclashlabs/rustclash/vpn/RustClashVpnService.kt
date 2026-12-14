@@ -36,6 +36,9 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -209,6 +212,7 @@ class RustClashVpnService : VpnService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var telemetryJob: Job? = null
     private var debugSliceJob: Job? = null
+    private var underlyingResyncRetryJob: Job? = null
     private val networkCallbackLifecycle =
         NetworkCallbackLifecycle<ConnectivityManager.NetworkCallback, HandlerThread>()
     private var screenStateReceiver: BroadcastReceiver? = null
@@ -217,12 +221,16 @@ class RustClashVpnService : VpnService() {
     private val instanceSessionToken = AtomicLong(0L)
     private val sliceCapturedForToken = AtomicLong(0L)
     private val lifecycleCoordinator = VpnServiceLifecycleCoordinator()
+    private val recoveryGuard = VpnRecoveryGuard()
 
     @Volatile
     private var isScreenInteractive: Boolean = true
 
     @Volatile
     private var lastScreenOffElapsedMs: Long = 0L
+
+    @Volatile
+    private var activeDemoMode: Boolean = false
 
     @Volatile
     private var engineRunningNative: Boolean = false
@@ -259,6 +267,13 @@ class RustClashVpnService : VpnService() {
         val promoted: Boolean,
     )
 
+    internal data class UnderlyingApplyResult(
+        val succeeded: Boolean,
+        val resetApplied: Boolean? = null,
+        val bindApplied: Boolean? = null,
+        val error: String? = null,
+    )
+
     @RequiresApi(Build.VERSION_CODES.S)
     private object Api31FgsHelper {
         fun isForegroundServiceStartNotAllowed(t: Throwable): Boolean =
@@ -285,6 +300,8 @@ class RustClashVpnService : VpnService() {
         private const val NOTIFICATION_CHANNEL_ID = "rust_clash_vpn_channel"
         private const val NOTIFICATION_ID = 19818
         internal const val NETWORK_CALLBACK_THREAD_NAME = "rc-net-cb"
+        internal const val POST_WAKE_OEM_FREEZE_GRACE_MS: Long = 90_000L
+        internal val UNDERLYING_RESYNC_RETRY_DELAYS_MS: List<Long> = listOf(1_500L, 4_000L)
 
         /**
          * Process-wide singleton `HandlerThread` (`rc-net-cb`) backing `ConnectivityManager`
@@ -323,6 +340,44 @@ class RustClashVpnService : VpnService() {
         internal val activeNativeSessionToken = AtomicLong(0L)
 
         val stateTracker = VpnStateTracker()
+        val networkHealthTracker = NetworkHealthTracker()
+
+        private val _networkHealthState = MutableStateFlow(NetworkHealthState.HEALTHY)
+        val networkHealthStateFlow: StateFlow<NetworkHealthState> = _networkHealthState.asStateFlow()
+
+        val currentNetworkHealthState: NetworkHealthState
+            get() = _networkHealthState.value
+
+        @Volatile
+        var currentUnderlyingValidated: Boolean = true
+            private set
+
+        @Volatile
+        var lastUnderlyingApplySucceeded: Boolean = true
+            private set
+
+        @Volatile
+        var currentUnderlyingHandle: Long = 0L
+            private set
+
+        @Volatile
+        var lastKnownTunAlive: Boolean = true
+            private set
+
+        @Volatile
+        var isUnderlyingResyncInProgress: Boolean = false
+            private set
+
+        @Volatile
+        private var lastScreenWakeElapsedMsGlobal: Long = 0L
+
+        @Volatile
+        private var lastWakeScreenOffDurationMsGlobal: Long = 0L
+
+        @Volatile
+        internal var elapsedRealtimeClock: () -> Long = {
+            runCatching { SystemClock.elapsedRealtime() }.getOrDefault(0L)
+        }
 
         @Volatile
         var lockdownWarning: String? = null
@@ -339,6 +394,214 @@ class RustClashVpnService : VpnService() {
         @Volatile
         var activeOutboundLabel: String = ""
             private set
+
+        internal fun setUnderlyingResyncInProgress(inProgress: Boolean) {
+            isUnderlyingResyncInProgress = inProgress
+        }
+
+        internal fun recordPostWakeScreenOffWindow(
+            wakeElapsedMs: Long,
+            screenOffDurationMs: Long,
+        ) {
+            lastScreenWakeElapsedMsGlobal = wakeElapsedMs
+            lastWakeScreenOffDurationMsGlobal = screenOffDurationMs
+        }
+
+        internal fun clearPostWakeScreenOffWindow() {
+            lastScreenWakeElapsedMsGlobal = 0L
+            lastWakeScreenOffDurationMsGlobal = 0L
+        }
+
+        fun currentPostWakeScreenOffDurationMs(
+            nowElapsedMs: Long = elapsedRealtimeClock(),
+        ): Long {
+            val wakeAt = lastScreenWakeElapsedMsGlobal
+            val sleepDur = lastWakeScreenOffDurationMsGlobal
+            if (wakeAt <= 0L || sleepDur <= 0L || nowElapsedMs < wakeAt) {
+                return 0L
+            }
+            return if ((nowElapsedMs - wakeAt) <= POST_WAKE_OEM_FREEZE_GRACE_MS) sleepDur else 0L
+        }
+
+        internal fun publishUnderlyingLinkState(
+            activeHandle: Long,
+            isValidated: Boolean,
+        ) {
+            currentUnderlyingHandle = activeHandle
+            currentUnderlyingValidated = activeHandle != 0L && isValidated
+            stateTracker.onUnderlyingNetworkStateChanged(activeHandle, isValidated)
+        }
+
+        internal fun publishUnderlyingApplyResult(succeeded: Boolean) {
+            lastUnderlyingApplySucceeded = succeeded
+            stateTracker.onUnderlyingApplyResult(succeeded)
+        }
+
+        internal fun publishNetworkHealthState(health: NetworkHealthState) {
+            networkHealthTracker.updateState(health)
+            stateTracker.onNetworkHealthChanged(health)
+            _networkHealthState.value = health
+        }
+
+        /**
+         * Evaluates passive network health combining `android_status_json_core` JSON with the latest
+         * Android underlying-network validation, apply, active-resync, and post-wake OEM-freeze grace
+         * state, and publishes it to [networkHealthStateFlow], [currentNetworkHealthState], and [stateTracker].
+         */
+        fun evaluateAndPublishNetworkHealth(
+            statusJson: String? = null,
+            isScreenInteractive: Boolean = true,
+            isDeviceIdleDoze: Boolean = false,
+            screenOffDurationMs: Long = currentPostWakeScreenOffDurationMs(),
+            hasOsFirewallEpermEvidence: Boolean = false,
+            isResyncInProgress: Boolean = isUnderlyingResyncInProgress,
+        ): NetworkHealthState {
+            val effectiveHandleOverride = if (currentUnderlyingHandle != 0L || stateTracker.state == VpnLifecycleState.RECONNECTING) {
+                currentUnderlyingHandle
+            } else {
+                null
+            }
+            val next = networkHealthTracker.evaluateStatusJsonAndRecord(
+                rawStatusJson = statusJson,
+                vpnState = stateTracker.state,
+                activeHandleOverride = effectiveHandleOverride,
+                isUnderlyingValidated = currentUnderlyingValidated,
+                lastUnderlyingApplySucceeded = lastUnderlyingApplySucceeded,
+                isScreenInteractive = isScreenInteractive,
+                isDeviceIdleDoze = isDeviceIdleDoze,
+                screenOffDurationMs = screenOffDurationMs,
+                hasOsFirewallEpermEvidence = hasOsFirewallEpermEvidence,
+                isResyncInProgress = isResyncInProgress,
+            )
+            lastKnownTunAlive = networkHealthTracker.lastTunAlive
+            stateTracker.onNetworkHealthChanged(next)
+            _networkHealthState.value = next
+            return next
+        }
+
+        internal fun resetNetworkHealthStateOnIdle() {
+            currentUnderlyingHandle = 0L
+            currentUnderlyingValidated = true
+            lastUnderlyingApplySucceeded = true
+            lastKnownTunAlive = true
+            isUnderlyingResyncInProgress = false
+            clearPostWakeScreenOffWindow()
+            networkHealthTracker.resetSession(NetworkHealthState.HEALTHY)
+            stateTracker.onNetworkHealthChanged(NetworkHealthState.HEALTHY)
+            _networkHealthState.value = NetworkHealthState.HEALTHY
+        }
+
+        internal fun pulseUnderlyingNetworksOnce(
+            applyNull: () -> Boolean,
+            applyTarget: () -> Boolean,
+        ): UnderlyingApplyResult {
+            val resetOk = try {
+                applyNull()
+            } catch (t: Throwable) {
+                return UnderlyingApplyResult(
+                    succeeded = false,
+                    resetApplied = false,
+                    bindApplied = null,
+                    error = t.message ?: t.javaClass.simpleName,
+                )
+            }
+            val bindOk = try {
+                applyTarget()
+            } catch (t: Throwable) {
+                return UnderlyingApplyResult(
+                    succeeded = false,
+                    resetApplied = resetOk,
+                    bindApplied = false,
+                    error = t.message ?: t.javaClass.simpleName,
+                )
+            }
+            val succeeded = resetOk && bindOk
+            return UnderlyingApplyResult(
+                succeeded = succeeded,
+                resetApplied = resetOk,
+                bindApplied = bindOk,
+                error = if (!succeeded) {
+                    "setUnderlyingNetworks returned false (resetOk=$resetOk, bindOk=$bindOk)"
+                } else {
+                    null
+                },
+            )
+        }
+
+        internal fun applyUnderlyingNetworksOnce(
+            apply: () -> Boolean,
+        ): UnderlyingApplyResult = try {
+            val ok = apply()
+            UnderlyingApplyResult(
+                succeeded = ok,
+                bindApplied = ok,
+                error = if (!ok) "setUnderlyingNetworks returned false" else null,
+            )
+        } catch (t: Throwable) {
+            UnderlyingApplyResult(
+                succeeded = false,
+                bindApplied = false,
+                error = t.message ?: t.javaClass.simpleName,
+            )
+        }
+
+        internal suspend fun executeBoundedUnderlyingApplyWithRetry(
+            retryDelaysMs: List<Long> = UNDERLYING_RESYNC_RETRY_DELAYS_MS,
+            sleepFn: suspend (Long) -> Unit = { ms -> delay(ms) },
+            shouldContinue: () -> Boolean,
+            attemptApply: () -> UnderlyingApplyResult,
+            onAttemptFailed: (attempt: Int, willRetry: Boolean, result: UnderlyingApplyResult) -> Unit,
+            onSucceeded: (attempt: Int, result: UnderlyingApplyResult) -> Unit,
+        ): UnderlyingApplyResult {
+            var attempt = 1
+            var lastResult = attemptApply()
+            if (lastResult.succeeded) {
+                onSucceeded(attempt, lastResult)
+                return lastResult
+            }
+            onAttemptFailed(attempt, retryDelaysMs.isNotEmpty(), lastResult)
+            for ((idx, backoffMs) in retryDelaysMs.withIndex()) {
+                sleepFn(backoffMs)
+                if (!shouldContinue()) {
+                    return lastResult
+                }
+                attempt++
+                lastResult = attemptApply()
+                if (lastResult.succeeded) {
+                    onSucceeded(attempt, lastResult)
+                    return lastResult
+                }
+                val hasMoreRetries = idx < retryDelaysMs.lastIndex
+                onAttemptFailed(attempt, hasMoreRetries, lastResult)
+            }
+            return lastResult
+        }
+
+        /**
+         * Executes `ACTION_SCREEN_ON` recovery actions in deterministic order:
+         * 1. Resync physical underlying network FIRST (`resyncUnderlying`) so Android's `NetworkMonitor`
+         *    and `VpnService.setUnderlyingNetworks` are fresh BEFORE native probes launch.
+         * 2. Exit low-power mode AFTER resync (`setNativeLowPowerMode(!isScreenStillInteractive())`),
+         *    so wake-triggered delay probes and auto-group refreshes run on the resynced link.
+         * 3. Capture overdue diagnostic slice if enabled.
+         */
+        internal suspend fun executeScreenOnWakeActions(
+            shouldResyncUnderlying: Boolean,
+            hasActiveSession: Boolean,
+            isNativeLoaded: Boolean,
+            isScreenStillInteractive: () -> Boolean,
+            resyncUnderlying: suspend () -> Unit,
+            setNativeLowPowerMode: (Boolean) -> Unit,
+            captureOverdueSliceIfNeeded: suspend () -> Unit = {},
+        ) {
+            if (shouldResyncUnderlying && hasActiveSession) {
+                runCatching { resyncUnderlying() }
+            }
+            if (isNativeLoaded) {
+                runCatching { setNativeLowPowerMode(!isScreenStillInteractive()) }
+            }
+            runCatching { captureOverdueSliceIfNeeded() }
+        }
 
         fun publishFreshStatusSnapshot(
             rawJson: String,
@@ -624,6 +887,7 @@ class RustClashVpnService : VpnService() {
             onClearSessionState = {
                 activeOutboundLabel = ""
                 clearFreshStatusSnapshot()
+                resetNetworkHealthStateOnIdle()
             },
             stopForegroundAndClearNotification = { stopForegroundAndClearNotification() },
             requestTileSync = { RustClashTileService.requestTileSync(this) },
@@ -805,15 +1069,25 @@ class RustClashVpnService : VpnService() {
         val priorToken = instanceSessionToken.getAndSet(0L)
         activeSessionEpoch = 0L
         engineRunningNative = false
+        activeDemoMode = demoMode
         lastScreenOffElapsedMs = 0L
+        clearPostWakeScreenOffWindow()
+        setUnderlyingResyncInProgress(false)
         cancelAndJoinTelemetryJob()
         debugSliceJob?.cancel()
         debugSliceJob = null
+        underlyingResyncRetryJob?.cancel()
+        underlyingResyncRetryJob = null
         unregisterNetworkHandoffObserver()
         unregisterScreenStateObserver()
         underlyingNetworkTracker.reset()
         underlyingNetworkTracker.setSingleBestMatchingMode(Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
         livePhysicalNetworks.clear()
+        networkHealthTracker.resetSession(NetworkHealthState.CHECKING)
+        publishUnderlyingLinkState(activeHandle = 0L, isValidated = true)
+        publishUnderlyingApplyResult(true)
+        publishNetworkHealthState(NetworkHealthState.CHECKING)
+        lastKnownTunAlive = true
 
         if (priorToken != 0L) {
             synchronized(nativeLifecycleLock) {
@@ -1013,6 +1287,8 @@ class RustClashVpnService : VpnService() {
                     lp = initialPhysicalSnapshot.linkProperties,
                     eventType = "NET_AVAILABLE",
                 )
+            } else {
+                publishNetworkHealthState(stateTracker.networkHealthState)
             }
 
             registerScreenStateObserver()
@@ -1027,6 +1303,8 @@ class RustClashVpnService : VpnService() {
             telemetryJob = null
             debugSliceJob?.cancel()
             debugSliceJob = null
+            underlyingResyncRetryJob?.cancel()
+            underlyingResyncRetryJob = null
             unregisterNetworkHandoffObserver()
             unregisterScreenStateObserver()
             livePhysicalNetworks.clear()
@@ -1053,6 +1331,7 @@ class RustClashVpnService : VpnService() {
                         stateTracker.onError(errMsg)
                     }
                     clearFreshStatusSnapshot()
+                    resetNetworkHealthStateOnIdle()
                     stopForegroundAndClearNotification()
                     shouldFinalize = true
                 }
@@ -1067,6 +1346,10 @@ class RustClashVpnService : VpnService() {
             runCatching { pendingPfd?.close() }
         }
     }
+
+    private fun isDeviceIdleDoze(): Boolean = runCatching {
+        getSystemService(PowerManager::class.java)?.isDeviceIdleMode ?: false
+    }.getOrDefault(false)
 
     private fun registerScreenStateObserver() {
         unregisterScreenStateObserver()
@@ -1105,6 +1388,10 @@ class RustClashVpnService : VpnService() {
                         } else {
                             0L
                         }
+                        recordPostWakeScreenOffWindow(
+                            wakeElapsedMs = wakeElapsedMs,
+                            screenOffDurationMs = screenOffDurationMs,
+                        )
                         if (!lifecycleCoordinator.isDestroyed &&
                             !lifecycleCoordinator.isRevokedForCurrentSession &&
                             isSessionRunningOrReconnecting()
@@ -1119,31 +1406,37 @@ class RustClashVpnService : VpnService() {
                                 DebugLogManager.getSliceIntervalSecs(this@RustClashVpnService) * 1000L
                         if (NativeBridge.isLoadedFast || shouldResyncUnderlying || shouldCaptureOverdueSlice) {
                             serviceScope.launch {
-                                if (NativeBridge.isLoadedFast) {
-                                    runCatching { NativeBridge.nativeSetLowPowerMode(!isScreenInteractive) }
-                                }
-                                if (shouldResyncUnderlying && expectedToken != 0L) {
-                                    resyncUnderlyingNetworkAfterScreenWake(
-                                        expectedToken = expectedToken,
-                                        screenOffDurationMs = screenOffDurationMs,
-                                    )
-                                }
-                                if (shouldCaptureOverdueSlice &&
-                                    stateTracker.state != VpnLifecycleState.RECONNECTING &&
-                                    DebugLogManager.isEnabled(this@RustClashVpnService)
-                                ) {
-                                    val intervalMs =
-                                        DebugLogManager.getSliceIntervalSecs(this@RustClashVpnService) * 1000L
-                                    if (DebugLogManager.currentWindowAgeMs() >= intervalMs) {
-                                        runCatching {
-                                            DebugLogManager.captureSlice(
-                                                context = this@RustClashVpnService,
-                                                stateDir = filesDir.absolutePath,
-                                                trigger = "screen-on",
-                                            )
+                                executeScreenOnWakeActions(
+                                    shouldResyncUnderlying = shouldResyncUnderlying,
+                                    hasActiveSession = expectedToken != 0L,
+                                    isNativeLoaded = NativeBridge.isLoadedFast,
+                                    isScreenStillInteractive = { isScreenInteractive },
+                                    resyncUnderlying = {
+                                        resyncUnderlyingNetworkAfterScreenWake(
+                                            expectedToken = expectedToken,
+                                            screenOffDurationMs = screenOffDurationMs,
+                                        )
+                                    },
+                                    setNativeLowPowerMode = { lowPower ->
+                                        NativeBridge.nativeSetLowPowerMode(lowPower)
+                                    },
+                                    captureOverdueSliceIfNeeded = {
+                                        if (shouldCaptureOverdueSlice &&
+                                            stateTracker.state != VpnLifecycleState.RECONNECTING &&
+                                            DebugLogManager.isEnabled(this@RustClashVpnService)
+                                        ) {
+                                            val intervalMs =
+                                                DebugLogManager.getSliceIntervalSecs(this@RustClashVpnService) * 1000L
+                                            if (DebugLogManager.currentWindowAgeMs() >= intervalMs) {
+                                                DebugLogManager.captureSlice(
+                                                    context = this@RustClashVpnService,
+                                                    stateDir = filesDir.absolutePath,
+                                                    trigger = "screen-on",
+                                                )
+                                            }
                                         }
-                                    }
-                                }
+                                    },
+                                )
                             }
                         }
                     }
@@ -1181,8 +1474,8 @@ class RustClashVpnService : VpnService() {
      * 3. Calls `ConnectivityManager.reportNetworkConnectivity(..., true)` to break Android
      *    `NetworkMonitor` out of multi-minute validation backoff if screen-off probes failed.
      * 4. Pulses `setUnderlyingNetworks(null)` -> `setUnderlyingNetworks([targetNet])` atomically
-     *    under [underlyingApplyLock] so `ConnectivityService` re-propagates VPN capabilities and
-     *    wakes client apps (such as Telegram stuck in `WaitingForNetwork`) without dropping `tun0`.
+     *    under [underlyingApplyLock] and inspects the actual Boolean results (scheduling bounded
+     *    1.5s / 4s backoff retries on failure instead of falsely logging success).
      */
     private fun resyncUnderlyingNetworkAfterScreenWake(
         expectedToken: Long,
@@ -1198,144 +1491,258 @@ class RustClashVpnService : VpnService() {
             return
         }
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
-
-        // 1. Prune any cached physical handles that vanished silently while callbacks were frozen.
-        for ((handle, net) in livePhysicalNetworks.entries.toList()) {
-            val caps = runCatching { cm.getNetworkCapabilities(net) }.getOrNull()
-            if (caps == null) {
-                livePhysicalNetworks.remove(handle, net)
-                val lostDecision = underlyingNetworkTracker.onUnderlyingLost(handle)
-                if (lostDecision.updateUnderlyingNetworks ||
-                    lostDecision.notifyNative ||
-                    lostDecision.triggerSessionRecovery
-                ) {
-                    DebugLogManager.onNetworkLostObserved(
-                        networkHandle = handle,
-                        lostActiveUnderlying = lostDecision.triggerSessionRecovery,
-                        fallbackHandle = lostDecision.effectiveHandle,
-                    )
-                    applyNetworkDecision(networkForHandle = null, decision = lostDecision)
+        setUnderlyingResyncInProgress(true)
+        refreshPassiveNetworkHealthQuick()
+        try {
+            // 1. Prune any cached physical handles that vanished silently while callbacks were frozen.
+            for ((handle, net) in livePhysicalNetworks.entries.toList()) {
+                val caps = runCatching { cm.getNetworkCapabilities(net) }.getOrNull()
+                if (caps == null) {
+                    livePhysicalNetworks.remove(handle, net)
+                    val lostDecision = underlyingNetworkTracker.onUnderlyingLost(handle)
+                    if (lostDecision.updateUnderlyingNetworks ||
+                        lostDecision.notifyNative ||
+                        lostDecision.triggerSessionRecovery
+                    ) {
+                        DebugLogManager.onNetworkLostObserved(
+                            networkHandle = handle,
+                            lostActiveUnderlying = lostDecision.triggerSessionRecovery,
+                            fallbackHandle = lostDecision.effectiveHandle,
+                        )
+                        applyNetworkDecision(networkForHandle = null, decision = lostDecision)
+                    }
                 }
             }
-        }
 
-        // 2. Discover all currently live networks (including active VPN handle for NetworkMonitor wakeup).
-        val poolByHandle = LinkedHashMap<Long, Network>()
-        for ((h, n) in livePhysicalNetworks) {
-            if (h != 0L) {
-                poolByHandle[h] = n
+            // 2. Discover all currently live networks (including active VPN handle for NetworkMonitor wakeup).
+            val poolByHandle = LinkedHashMap<Long, Network>()
+            for ((h, n) in livePhysicalNetworks) {
+                if (h != 0L) {
+                    poolByHandle[h] = n
+                }
             }
-        }
-        @Suppress("DEPRECATION")
-        val osAllNetworks = runCatching { cm.allNetworks.toList() }.getOrDefault(emptyList())
-        for (n in osAllNetworks) {
-            val h = n.networkHandle
-            if (h != 0L) {
-                poolByHandle.putIfAbsent(h, n)
+            @Suppress("DEPRECATION")
+            val osAllNetworks = runCatching { cm.allNetworks.toList() }.getOrDefault(emptyList())
+            for (n in osAllNetworks) {
+                val h = n.networkHandle
+                if (h != 0L) {
+                    poolByHandle.putIfAbsent(h, n)
+                }
             }
-        }
-        val activeDefault = runCatching { cm.activeNetwork }.getOrNull()
-        if (activeDefault != null && activeDefault.networkHandle != 0L) {
-            poolByHandle.putIfAbsent(activeDefault.networkHandle, activeDefault)
-        }
-
-        var vpnNetwork: Network? = null
-        val capsByHandle = HashMap<Long, NetworkCapabilities>(poolByHandle.size)
-        val lpByHandle = HashMap<Long, LinkProperties?>(poolByHandle.size)
-        val candidates = ArrayList<WakeupPhysicalNetworkCandidate>(poolByHandle.size)
-
-        for ((handle, net) in poolByHandle) {
-            val caps = runCatching { cm.getNetworkCapabilities(net) }.getOrNull() ?: continue
-            val isVpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
-            if (isVpn) {
-                vpnNetwork = net
-                continue
+            val activeDefault = runCatching { cm.activeNetwork }.getOrNull()
+            if (activeDefault != null && activeDefault.networkHandle != 0L) {
+                poolByHandle.putIfAbsent(activeDefault.networkHandle, activeDefault)
             }
-            val hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            if (hasInternet) {
-                livePhysicalNetworks[handle] = net
+
+            var vpnNetwork: Network? = null
+            val capsByHandle = HashMap<Long, NetworkCapabilities>(poolByHandle.size)
+            val lpByHandle = HashMap<Long, LinkProperties?>(poolByHandle.size)
+            val candidates = ArrayList<WakeupPhysicalNetworkCandidate>(poolByHandle.size)
+
+            for ((handle, net) in poolByHandle) {
+                val caps = runCatching { cm.getNetworkCapabilities(net) }.getOrNull() ?: continue
+                val isVpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                if (isVpn) {
+                    vpnNetwork = net
+                    continue
+                }
+                val hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                if (hasInternet) {
+                    livePhysicalNetworks[handle] = net
+                }
+                val lp = runCatching { cm.getLinkProperties(net) }.getOrNull()
+                capsByHandle[handle] = caps
+                lpByHandle[handle] = lp
+                val hasIpv6 = if (lp != null) {
+                    hasGlobalUnicastIpv6Link(lp)
+                } else {
+                    underlyingNetworkTracker.knownHasIpv6(handle) ?: false
+                }
+                candidates.add(
+                    WakeupPhysicalNetworkCandidate(
+                        networkHandle = handle,
+                        isVpnTransport = false,
+                        hasInternetCapability = hasInternet,
+                        isWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
+                        isCellular = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR),
+                        isEthernet = caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET),
+                        isValidated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+                        hasIpv6 = hasIpv6,
+                    ),
+                )
             }
-            val lp = runCatching { cm.getLinkProperties(net) }.getOrNull()
-            capsByHandle[handle] = caps
-            lpByHandle[handle] = lp
-            val hasIpv6 = if (lp != null) {
-                hasGlobalUnicastIpv6Link(lp)
-            } else {
-                underlyingNetworkTracker.knownHasIpv6(handle) ?: false
-            }
-            candidates.add(
-                WakeupPhysicalNetworkCandidate(
-                    networkHandle = handle,
-                    isVpnTransport = false,
-                    hasInternetCapability = hasInternet,
-                    isWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
-                    isCellular = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR),
-                    isEthernet = caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET),
-                    isValidated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
-                    hasIpv6 = hasIpv6,
-                ),
-            )
-        }
 
-        val best = selectBestWakeupPhysicalCandidate(
-            candidates = candidates,
-            currentActiveHandle = underlyingNetworkTracker.currentActiveHandle(),
-        ) ?: return
-        val targetNet = poolByHandle[best.networkHandle] ?: return
-        val targetCaps = capsByHandle[best.networkHandle] ?: return
-        val targetLp = lpByHandle[best.networkHandle]
+            val best = selectBestWakeupPhysicalCandidate(
+                candidates = candidates,
+                currentActiveHandle = underlyingNetworkTracker.currentActiveHandle(),
+            ) ?: return
+            val targetNet = poolByHandle[best.networkHandle] ?: return
+            val targetCaps = capsByHandle[best.networkHandle] ?: return
+            val targetLp = lpByHandle[best.networkHandle]
 
-        if (instanceSessionToken.get() != expectedToken ||
-            activeNativeSessionToken.get() != expectedToken ||
-            lifecycleCoordinator.isDestroyed ||
-            lifecycleCoordinator.isRevokedForCurrentSession ||
-            !isSessionRunningOrReconnecting()
-        ) {
-            return
-        }
-
-        // 3. Reconcile tracker & Rust state first in case physical handle/transport/IPv6 changed while asleep.
-        applyCapabilitiesTransition(
-            network = targetNet,
-            caps = targetCaps,
-            lp = targetLp,
-            eventType = "NET_CAPS",
-        )
-
-        // 4. Wake Android NetworkMonitor out of exponential backoff if screen-off probes failed.
-        runCatching { cm.reportNetworkConnectivity(targetNet, true) }
-        if (vpnNetwork != null) {
-            runCatching { cm.reportNetworkConnectivity(vpnNetwork, true) }
-        }
-
-        // 5. Losslessly pulse `null` (system default physical network) -> `[targetNet]` so
-        //    ConnectivityService observes a concrete underlying-network update and refreshes `tun0`
-        //    capabilities/broadcasts without ever marking the VPN disconnected (`emptyArray()`).
-        var pulsed = false
-        synchronized(underlyingApplyLock) {
-            if (instanceSessionToken.get() == expectedToken &&
-                activeNativeSessionToken.get() == expectedToken &&
-                !lifecycleCoordinator.isDestroyed &&
-                !lifecycleCoordinator.isRevokedForCurrentSession &&
-                isSessionRunningOrReconnecting() &&
-                underlyingNetworkTracker.currentActiveHandle() == best.networkHandle
+            if (instanceSessionToken.get() != expectedToken ||
+                activeNativeSessionToken.get() != expectedToken ||
+                lifecycleCoordinator.isDestroyed ||
+                lifecycleCoordinator.isRevokedForCurrentSession ||
+                !isSessionRunningOrReconnecting()
             ) {
-                runCatching { setUnderlyingNetworks(null) }
-                runCatching { setUnderlyingNetworks(arrayOf(targetNet)) }
-                pulsed = true
+                return
             }
-        }
 
-        if (pulsed) {
-            DebugLogManager.onPostSleepNetworkResynced(
-                screenOffDurationMs = screenOffDurationMs,
-                networkHandle = best.networkHandle,
-                isWifi = best.isWifi,
-                isCellular = best.isCellular,
-                isEthernet = best.isEthernet,
-                isValidated = best.isValidated,
-                hasIpv6 = best.hasIpv6,
+            // 3. Reconcile tracker & Rust state first in case physical handle/transport/IPv6 changed while asleep.
+            applyCapabilitiesTransition(
+                network = targetNet,
+                caps = targetCaps,
+                lp = targetLp,
+                eventType = "NET_CAPS",
             )
+
+            // 4. Wake Android NetworkMonitor out of exponential backoff if screen-off probes failed.
+            runCatching { cm.reportNetworkConnectivity(targetNet, true) }
+            if (vpnNetwork != null) {
+                runCatching { cm.reportNetworkConnectivity(vpnNetwork, true) }
+            }
+
+            // 5. Losslessly pulse `null` (system default physical network) -> `[targetNet]` and inspect
+            //    the actual Boolean return values so failures are logged and retried with bounded backoff.
+            var applyResult: UnderlyingApplyResult? = null
+            synchronized(underlyingApplyLock) {
+                if (instanceSessionToken.get() == expectedToken &&
+                    activeNativeSessionToken.get() == expectedToken &&
+                    !lifecycleCoordinator.isDestroyed &&
+                    !lifecycleCoordinator.isRevokedForCurrentSession &&
+                    isSessionRunningOrReconnecting() &&
+                    underlyingNetworkTracker.currentActiveHandle() == best.networkHandle
+                ) {
+                    applyResult = pulseUnderlyingNetworksOnce(
+                        applyNull = { setUnderlyingNetworks(null) },
+                        applyTarget = { setUnderlyingNetworks(arrayOf(targetNet)) },
+                    )
+                }
+            }
+
+            val result = applyResult ?: return
+            publishUnderlyingApplyResult(result.succeeded)
+            if (result.succeeded) {
+                underlyingResyncRetryJob?.cancel()
+                underlyingResyncRetryJob = null
+                DebugLogManager.onPostSleepNetworkResynced(
+                    screenOffDurationMs = screenOffDurationMs,
+                    networkHandle = best.networkHandle,
+                    isWifi = best.isWifi,
+                    isCellular = best.isCellular,
+                    isEthernet = best.isEthernet,
+                    isValidated = best.isValidated,
+                    hasIpv6 = best.hasIpv6,
+                    resetApplied = result.resetApplied,
+                    bindApplied = result.bindApplied,
+                )
+            } else {
+                DebugLogManager.onUnderlyingNetworkResyncFailed(
+                    reason = "screen-wake",
+                    networkHandle = best.networkHandle,
+                    resetApplied = result.resetApplied,
+                    bindApplied = result.bindApplied,
+                    attempt = 1,
+                    willRetry = UNDERLYING_RESYNC_RETRY_DELAYS_MS.isNotEmpty(),
+                    error = result.error,
+                )
+                scheduleBoundedUnderlyingResyncRetry(
+                    expectedToken = expectedToken,
+                    targetHandle = best.networkHandle,
+                    targetNet = targetNet,
+                    reason = "screen-wake",
+                    pulseNullFirst = true,
+                    wakeCandidate = best,
+                    screenOffDurationMs = screenOffDurationMs,
+                )
+            }
+        } finally {
+            setUnderlyingResyncInProgress(false)
+            refreshPassiveNetworkHealthQuick()
+        }
+    }
+
+    private fun scheduleBoundedUnderlyingResyncRetry(
+        expectedToken: Long,
+        targetHandle: Long,
+        targetNet: Network,
+        reason: String,
+        pulseNullFirst: Boolean,
+        wakeCandidate: WakeupPhysicalNetworkCandidate? = null,
+        screenOffDurationMs: Long = 0L,
+    ) {
+        if (expectedToken == 0L || targetHandle == 0L) return
+        underlyingResyncRetryJob?.cancel()
+        underlyingResyncRetryJob = serviceScope.launch {
+            for ((idx, backoffMs) in UNDERLYING_RESYNC_RETRY_DELAYS_MS.withIndex()) {
+                delay(backoffMs)
+                if (!isActive ||
+                    instanceSessionToken.get() != expectedToken ||
+                    activeNativeSessionToken.get() != expectedToken ||
+                    lifecycleCoordinator.isDestroyed ||
+                    lifecycleCoordinator.isRevokedForCurrentSession ||
+                    !isSessionRunningOrReconnecting() ||
+                    underlyingNetworkTracker.currentActiveHandle() != targetHandle
+                ) {
+                    return@launch
+                }
+                val liveNet = livePhysicalNetworks[targetHandle] ?: targetNet
+                var attemptResult: UnderlyingApplyResult? = null
+                synchronized(underlyingApplyLock) {
+                    if (instanceSessionToken.get() == expectedToken &&
+                        activeNativeSessionToken.get() == expectedToken &&
+                        !lifecycleCoordinator.isDestroyed &&
+                        !lifecycleCoordinator.isRevokedForCurrentSession &&
+                        isSessionRunningOrReconnecting() &&
+                        underlyingNetworkTracker.currentActiveHandle() == targetHandle
+                    ) {
+                        attemptResult = if (pulseNullFirst) {
+                            pulseUnderlyingNetworksOnce(
+                                applyNull = { setUnderlyingNetworks(null) },
+                                applyTarget = { setUnderlyingNetworks(arrayOf(liveNet)) },
+                            )
+                        } else {
+                            applyUnderlyingNetworksOnce { setUnderlyingNetworks(arrayOf(liveNet)) }
+                        }
+                    }
+                }
+                val res = attemptResult ?: return@launch
+                val attemptNumber = idx + 2
+                publishUnderlyingApplyResult(res.succeeded)
+                if (res.succeeded) {
+                    if (wakeCandidate != null) {
+                        DebugLogManager.onPostSleepNetworkResynced(
+                            screenOffDurationMs = screenOffDurationMs,
+                            networkHandle = wakeCandidate.networkHandle,
+                            isWifi = wakeCandidate.isWifi,
+                            isCellular = wakeCandidate.isCellular,
+                            isEthernet = wakeCandidate.isEthernet,
+                            isValidated = wakeCandidate.isValidated,
+                            hasIpv6 = wakeCandidate.hasIpv6,
+                            resetApplied = res.resetApplied,
+                            bindApplied = res.bindApplied,
+                        )
+                    } else {
+                        DebugLogManager.recordEvent(
+                            "NET_WAKE_SYNC",
+                            "reason=$reason handle=$targetHandle attempt=$attemptNumber bindOk=${res.bindApplied}",
+                        )
+                    }
+                    refreshPassiveNetworkHealthQuick()
+                    return@launch
+                }
+                val hasMoreRetries = idx < UNDERLYING_RESYNC_RETRY_DELAYS_MS.lastIndex
+                DebugLogManager.onUnderlyingNetworkResyncFailed(
+                    reason = reason,
+                    networkHandle = targetHandle,
+                    resetApplied = res.resetApplied,
+                    bindApplied = res.bindApplied,
+                    attempt = attemptNumber,
+                    willRetry = hasMoreRetries,
+                    error = res.error,
+                )
+            }
         }
     }
 
@@ -1501,22 +1908,57 @@ class RustClashVpnService : VpnService() {
         networkForHandle: Network?,
         decision: NetworkTransitionDecision,
     ) {
+        publishUnderlyingLinkState(
+            activeHandle = decision.effectiveHandle,
+            isValidated = decision.isValidated,
+        )
+        var applyResult: UnderlyingApplyResult? = null
+        var retryTargetNet: Network? = null
+        val sessionToken = instanceSessionToken.get()
         if (decision.updateUnderlyingNetworks) {
             synchronized(underlyingApplyLock) {
                 if (!lifecycleCoordinator.isDestroyed &&
                     !lifecycleCoordinator.isRevokedForCurrentSession &&
-                    instanceSessionToken.get() != 0L &&
+                    sessionToken != 0L &&
+                    instanceSessionToken.get() == sessionToken &&
                     underlyingNetworkTracker.currentActiveHandle() == decision.effectiveHandle
                 ) {
                     if (decision.effectiveHandle == 0L) {
-                        runCatching { setUnderlyingNetworks(emptyArray()) }
+                        applyResult = applyUnderlyingNetworksOnce { setUnderlyingNetworks(emptyArray()) }
                     } else {
                         val resolvedNet = livePhysicalNetworks[decision.effectiveHandle]
                             ?: networkForHandle?.takeIf { it.networkHandle == decision.effectiveHandle }
                         if (resolvedNet != null) {
-                            runCatching { setUnderlyingNetworks(arrayOf(resolvedNet)) }
+                            retryTargetNet = resolvedNet
+                            applyResult = applyUnderlyingNetworksOnce { setUnderlyingNetworks(arrayOf(resolvedNet)) }
                         }
                     }
+                }
+            }
+        }
+        applyResult?.let { res ->
+            publishUnderlyingApplyResult(res.succeeded)
+            if (res.succeeded) {
+                underlyingResyncRetryJob?.cancel()
+                underlyingResyncRetryJob = null
+            } else {
+                val canRetry = decision.effectiveHandle != 0L && retryTargetNet != null
+                DebugLogManager.onUnderlyingNetworkResyncFailed(
+                    reason = "handoff",
+                    networkHandle = decision.effectiveHandle,
+                    bindApplied = res.bindApplied,
+                    attempt = 1,
+                    willRetry = canRetry && UNDERLYING_RESYNC_RETRY_DELAYS_MS.isNotEmpty(),
+                    error = res.error,
+                )
+                if (canRetry) {
+                    scheduleBoundedUnderlyingResyncRetry(
+                        expectedToken = sessionToken,
+                        targetHandle = decision.effectiveHandle,
+                        targetNet = retryTargetNet!!,
+                        reason = "handoff",
+                        pulseNullFirst = false,
+                    )
                 }
             }
         }
@@ -1530,16 +1972,113 @@ class RustClashVpnService : VpnService() {
             }
         }
         if (decision.triggerSessionRecovery) {
-            triggerPostWakeupOrHandoffRecovery("network-handoff", decision.effectiveHandle)
+            triggerPostWakeupOrHandoffRecovery(
+                reason = "network-handoff",
+                effectiveHandle = decision.effectiveHandle,
+                isValidated = decision.isValidated,
+            )
         }
+        refreshPassiveNetworkHealthQuick()
     }
 
-    @Suppress("UNUSED_PARAMETER")
-    private fun triggerPostWakeupOrHandoffRecovery(reason: String, effectiveHandle: Long) {
+    private fun triggerPostWakeupOrHandoffRecovery(
+        reason: String,
+        effectiveHandle: Long,
+        isValidated: Boolean = underlyingNetworkTracker.currentIsValidated(),
+    ) {
         if (effectiveHandle == 0L) {
             stateTracker.onUnderlyingLost()
         } else {
             stateTracker.onNetworkHandoff()
+            if (!isValidated || !lastUnderlyingApplySucceeded) {
+                triggerBoundedWakeOrHandoffRecovery(reason = reason, effectiveHandle = effectiveHandle)
+            }
+        }
+    }
+
+    /**
+     * Bounded event-driven wake/handoff recovery helper (screen-on ONLY, >= 30s cooldown,
+     * never during screen-off/Doze). Nudges `ConnectivityManager.reportNetworkConnectivity`
+     * without rebuilding the TUN interface.
+     */
+    private fun triggerBoundedWakeOrHandoffRecovery(
+        reason: String,
+        effectiveHandle: Long,
+    ) {
+        if (effectiveHandle == 0L) return
+        val allowed = recoveryGuard.tryConsumeWakeHandoffRecovery(
+            nowElapsedMs = SystemClock.elapsedRealtime(),
+            isScreenInteractive = isScreenInteractive,
+            isDeviceIdleDoze = isDeviceIdleDoze(),
+        )
+        if (!allowed) return
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        val net = livePhysicalNetworks[effectiveHandle] ?: return
+        runCatching { cm.reportNetworkConnectivity(net, true) }
+        DebugLogManager.recordEvent(
+            "NET_RECOVERY_PROBE",
+            "reason=$reason handle=$effectiveHandle validated=${underlyingNetworkTracker.currentIsValidated()} applyOk=$lastUnderlyingApplySucceeded",
+        )
+    }
+
+    private fun refreshPassiveNetworkHealthQuick() {
+        val st = stateTracker.state
+        if (st != VpnLifecycleState.RUNNING && st != VpnLifecycleState.RECONNECTING) {
+            return
+        }
+        val currentRaw = latestStatusJson.takeIf { latestStatusUpdatedAtMs > 0L }
+        evaluateAndPublishNetworkHealth(
+            statusJson = currentRaw,
+            isScreenInteractive = isScreenInteractive,
+            isDeviceIdleDoze = isDeviceIdleDoze(),
+            screenOffDurationMs = currentPostWakeScreenOffDurationMs(),
+            isResyncInProgress = isUnderlyingResyncInProgress,
+        )
+    }
+
+    /**
+     * Bounded dead-TUN self-heal restart (max 1 auto-reestablish per 5 min cooldown, screen-on ONLY,
+     * never during screen-off/Doze) invoked when native `fd_bridge` reports `tunAlive == false`.
+     */
+    private fun triggerBoundedTunSelfHealIfAllowed(expectedToken: Long) {
+        if (expectedToken == 0L) return
+        val allowed = recoveryGuard.tryConsumeTunSelfHeal(
+            nowElapsedMs = SystemClock.elapsedRealtime(),
+            isScreenInteractive = isScreenInteractive,
+            isDeviceIdleDoze = isDeviceIdleDoze(),
+            isSessionRunning = stateTracker.state == VpnLifecycleState.RUNNING,
+            tunAlive = false,
+        )
+        if (!allowed) return
+        DebugLogManager.recordEvent("TUN_SELF_HEAL", "tunAlive=false triggering bounded VPN tunnel re-establish")
+        serviceScope.launch {
+            sessionMutex.withLock {
+                if (instanceSessionToken.get() != expectedToken ||
+                    activeNativeSessionToken.get() != expectedToken ||
+                    lifecycleCoordinator.isDestroyed ||
+                    lifecycleCoordinator.isRevokedForCurrentSession ||
+                    !isScreenInteractive ||
+                    isDeviceIdleDoze()
+                ) {
+                    return@withLock
+                }
+                val cmdId = lifecycleCoordinator.lastDeliveredCommandId
+                val nextEpoch = synchronized(notificationLock) {
+                    val epoch = lifecycleCoordinator.onStartRequested(cmdId)
+                    if (epoch != 0L) {
+                        stateTracker.onStartRequested()
+                    }
+                    epoch
+                }
+                if (nextEpoch == 0L) {
+                    return@withLock
+                }
+                startVpnSessionInternal(
+                    demoMode = activeDemoMode,
+                    startCommandId = cmdId,
+                    startEpoch = nextEpoch,
+                )
+            }
         }
     }
 
@@ -1607,6 +2146,7 @@ class RustClashVpnService : VpnService() {
         telemetryJob = serviceScope.launch {
             var lastTitle = ""
             var lastBody = ""
+            var reportedTunDeadForToken = 0L
             while (isActive && isScreenInteractive && isSessionRunningOrReconnecting()) {
                 val myToken = instanceSessionToken.get()
                 if (myToken == 0L || activeNativeSessionToken.get() != myToken) {
@@ -1668,6 +2208,26 @@ class RustClashVpnService : VpnService() {
                     if (!obj.optBoolean("running", false)) {
                         return@runCatching
                     }
+                    val health = evaluateAndPublishNetworkHealth(
+                        statusJson = raw,
+                        isScreenInteractive = isScreenInteractive,
+                        isDeviceIdleDoze = isDeviceIdleDoze(),
+                        screenOffDurationMs = currentPostWakeScreenOffDurationMs(),
+                        isResyncInProgress = isUnderlyingResyncInProgress,
+                    )
+                    val tunAlive = if (obj.has("tunAlive") && !obj.isNull("tunAlive")) {
+                        obj.optBoolean("tunAlive", true)
+                    } else {
+                        true
+                    }
+                    if (!tunAlive) {
+                        if (reportedTunDeadForToken != myToken) {
+                            reportedTunDeadForToken = myToken
+                            val rxErr = obj.optString("lastRxError", "").ifBlank { "rx_thread_exited" }
+                            DebugLogManager.recordEvent("TUN_DEAD", "tunAlive=false err=$rxErr")
+                        }
+                        triggerBoundedTunSelfHealIfAllowed(expectedToken = myToken)
+                    }
                     val up = formatBytesPerSec(obj.optLong("upRate", 0L))
                     val down = formatBytesPerSec(obj.optLong("downRate", 0L))
                     val modeRaw = obj.optString("mode", "rule").lowercase()
@@ -1678,8 +2238,11 @@ class RustClashVpnService : VpnService() {
                     }
                     val outbound = obj.optString("effectiveOutbound", "DIRECT")
                     val conns = obj.optInt("activeConnections", 0)
-                    val nextTitle = "RustClash 已连接 · $modeLabel"
-                    val nextBody = "↓ $down  ↑ $up  ·  $outbound ($conns 活跃连接)"
+                    val (nextTitle, nextBody) = if (health == NetworkHealthState.TUN_ERROR) {
+                        "RustClash 隧道异常 · $modeLabel" to "检测到 TUN 通道异常，正在恢复或请重新连接"
+                    } else {
+                        "RustClash 已连接 · $modeLabel" to "↓ $down  ↑ $up  ·  $outbound ($conns 活跃连接)"
+                    }
                     synchronized(notificationLock) {
                         if (canPostSessionNotification(
                                 coroutineActive = isActive,
@@ -1754,6 +2317,8 @@ class RustClashVpnService : VpnService() {
         telemetryJob = null
         debugSliceJob?.cancel()
         debugSliceJob = null
+        underlyingResyncRetryJob?.cancel()
+        underlyingResyncRetryJob = null
         unregisterNetworkHandoffObserver(markDestroyed = true)
         unregisterScreenStateObserver()
         lastScreenOffElapsedMs = 0L
@@ -1766,6 +2331,7 @@ class RustClashVpnService : VpnService() {
             activeOutboundLabel = ""
             stateTracker.onStopped()
             clearFreshStatusSnapshot()
+            resetNetworkHealthStateOnIdle()
             RustClashTileService.requestTileSync(this)
         }
         stopForegroundAndClearNotification()
@@ -1819,6 +2385,8 @@ class RustClashVpnService : VpnService() {
         cancelAndJoinTelemetryJob()
         debugSliceJob?.cancel()
         debugSliceJob = null
+        underlyingResyncRetryJob?.cancel()
+        underlyingResyncRetryJob = null
         unregisterNetworkHandoffObserver()
         unregisterScreenStateObserver()
         lastScreenOffElapsedMs = 0L
@@ -1852,6 +2420,7 @@ class RustClashVpnService : VpnService() {
             onClearSessionState = {
                 activeOutboundLabel = ""
                 clearFreshStatusSnapshot()
+                resetNetworkHealthStateOnIdle()
             },
             stopForegroundAndClearNotification = { stopForegroundAndClearNotification() },
             requestTileSync = { RustClashTileService.requestTileSync(this) },

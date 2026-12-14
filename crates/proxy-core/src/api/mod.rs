@@ -1805,6 +1805,8 @@ struct ImportUrisReq {
     profile_name: Option<String>,
     #[serde(default)]
     auto_update_interval_secs: Option<u64>,
+    #[serde(default, alias = "strict-compat")]
+    strict_compat: bool,
 }
 
 fn summarize_node_redacted(node: &ProxyNodeConfig) -> serde_json::Value {
@@ -1991,40 +1993,30 @@ async fn post_import_uris(
     Json(req): Json<ImportUrisReq>,
 ) -> impl IntoResponse {
     if req.apply {
-        let prev_snap = engine.config_snapshot();
-        let prev_is_ephemeral = prev_snap.is_ephemeral_secret;
-        let prev_secret = prev_snap.secret.filter(|s| !s.trim().is_empty());
-        match engine
-            .import_unified_live_with_options(
-                &req.uris,
-                req.profile_name.as_deref(),
-                req.deduplicate,
-                req.auto_select,
-                req.auto_update_interval_secs,
-            )
-            .await
+        let mgr = match ensure_profile_manager(&engine) {
+            Ok(m) => m,
+            Err(e) => {
+                let safe_msg = crate::config::uri::redact_sensitive_text(&e.to_string());
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "message": safe_msg })),
+                )
+                    .into_response();
+            }
+        };
+        match crate::profile::transaction::import_unified_transactional(
+            &engine,
+            &mgr,
+            &req.uris,
+            req.profile_name.as_deref(),
+            req.deduplicate,
+            req.auto_select,
+            req.auto_update_interval_secs,
+            req.strict_compat,
+        )
+        .await
         {
             Ok(report) => {
-                if let Some(sec) = prev_secret
-                    && engine
-                        .config_snapshot()
-                        .secret
-                        .as_deref()
-                        .unwrap_or("")
-                        .trim()
-                        .is_empty()
-                    && !engine.demo_info().enabled
-                {
-                    let mut live_cfg = engine.config_snapshot();
-                    live_cfg.secret = Some(sec);
-                    live_cfg.is_ephemeral_secret = prev_is_ephemeral;
-                    let _ = engine
-                        .activate_profile_config_with_selections(
-                            live_cfg,
-                            Some(&report.selected_groups),
-                        )
-                        .await;
-                }
                 let added_set: std::collections::HashSet<&str> =
                     report.added_nodes.iter().map(String::as_str).collect();
                 let mut nodes: Vec<_> = report
@@ -2043,7 +2035,28 @@ async fn post_import_uris(
                         .collect();
                 }
                 let eff = engine.router().effective_primary_outbound();
-                let active_profile_id = engine.profile_manager().map(|m| m.active_profile_id());
+                engine.hub().push_log(
+                    "info",
+                    format!(
+                        "Imported {} node(s) ({} skipped duplicate, {} skipped unsupported), active outbound: {} ({})",
+                        report.added_nodes.len(),
+                        report.skipped_duplicates,
+                        report.skipped_unsupported.len(),
+                        eff.effective_outbound,
+                        eff.effective_protocol
+                    ),
+                );
+                if let Some(ref compat) = report.compatibility_report
+                    && let Some(warn_msg) = compat.warning_summary(engine.config_snapshot().mode)
+                {
+                    engine.hub().push_log("warn", warn_msg);
+                } else if let Some(ref rule_rep) = report.rule_sanitization
+                    && let Some(warn_msg) = rule_rep.warning_summary(engine.config_snapshot().mode)
+                {
+                    engine.hub().push_log("warn", warn_msg);
+                }
+                let active_profile_id = mgr.active_profile_id();
+                let snapshot = mgr.snapshot();
                 (
                     StatusCode::OK,
                     Json(serde_json::json!({
@@ -2055,10 +2068,12 @@ async fn post_import_uris(
                         "skipped-duplicates": report.skipped_duplicates,
                         "skipped-unsupported": report.skipped_unsupported,
                         "rule-sanitization": report.rule_sanitization,
+                        "compatibility-report": report.compatibility_report,
                         "total-nodes": report.total_nodes,
                         "nodes": nodes,
                         "selected-groups": report.selected_groups,
                         "effective-outbound": eff,
+                        "snapshot": snapshot,
                     })),
                 )
                     .into_response()
@@ -2075,26 +2090,62 @@ async fn post_import_uris(
     } else {
         match crate::profile::classify_import_input(&req.uris) {
             Ok((kind, normalized)) => {
-                let preview_res: Result<(
-                    Vec<ProxyNodeConfig>,
-                    Vec<crate::config::SkippedProxyEntry>,
-                    Option<crate::config::RuleSanitizationReport>,
-                )> = match kind {
+                struct PreviewParseResult {
+                    nodes: Vec<ProxyNodeConfig>,
+                    skipped: Vec<crate::config::SkippedProxyEntry>,
+                    rule_sanitization: Option<crate::config::RuleSanitizationReport>,
+                    compatibility_report: Option<crate::config::CompatibilityReport>,
+                }
+                let preview_res: Result<PreviewParseResult> = match kind {
                     crate::profile::ImportInputKind::ShareUris
                     | crate::profile::ImportInputKind::Base64UriList => {
                         crate::config::uri::parse_subscription_uris_best_effort(&normalized)
-                            .map(|(nodes, skipped)| (nodes, skipped, None))
+                            .and_then(|(nodes, skipped)| {
+                                let compat =
+                                    crate::config::CompatibilityReport::from_skipped_proxies(
+                                        skipped.clone(),
+                                    );
+                                if req.strict_compat {
+                                    compat.check_strict()?;
+                                }
+                                Ok(PreviewParseResult {
+                                    nodes,
+                                    skipped,
+                                    rule_sanitization: None,
+                                    compatibility_report: Some(compat),
+                                })
+                            })
                     }
                     crate::profile::ImportInputKind::ClashYaml => {
-                        ClashConfig::from_yaml_str_sanitized_with_report(&normalized)
-                            .map(|(c, skipped, r_rep)| (c.proxies, skipped, Some(r_rep)))
+                        ClashConfig::from_yaml_str_with_compat(&normalized, req.strict_compat).map(
+                            |(c, compat)| {
+                                let r_rep = compat.rule_sanitization_report();
+                                let skipped = compat.skipped_proxies.clone();
+                                PreviewParseResult {
+                                    nodes: c.proxies,
+                                    skipped,
+                                    rule_sanitization: Some(r_rep),
+                                    compatibility_report: Some(compat),
+                                }
+                            },
+                        )
                     }
                     crate::profile::ImportInputKind::HttpsSubscriptionUrl => {
-                        Ok((Vec::new(), Vec::new(), None))
+                        Ok(PreviewParseResult {
+                            nodes: Vec::new(),
+                            skipped: Vec::new(),
+                            rule_sanitization: None,
+                            compatibility_report: None,
+                        })
                     }
                 };
                 match preview_res {
-                    Ok((nodes, skipped, rule_sanitization)) => {
+                    Ok(PreviewParseResult {
+                        nodes,
+                        skipped,
+                        rule_sanitization,
+                        compatibility_report,
+                    }) => {
                         let summaries: Vec<_> = nodes.iter().map(summarize_node_redacted).collect();
                         (
                             StatusCode::OK,
@@ -2104,6 +2155,7 @@ async fn post_import_uris(
                                 "count": summaries.len(),
                                 "skipped-unsupported": skipped,
                                 "rule-sanitization": rule_sanitization,
+                                "compatibility-report": compatibility_report,
                                 "nodes": summaries,
                             })),
                         )
@@ -2876,34 +2928,10 @@ async fn post_create_profile_api(
         }
     };
 
-    let prev_snap = engine.config_snapshot();
-    let prev_is_ephemeral = prev_snap.is_ephemeral_secret;
-    let prev_secret = prev_snap.secret.filter(|s| !s.trim().is_empty());
-    let checkpoint = mgr.capture_checkpoint();
-
-    match mgr.create_profile_full(spec).await {
-        Ok((meta, maybe_cfg, skipped_unsupported, rule_sanitization)) => {
-            let mode_for_warn = maybe_cfg.as_ref().map(|c| c.mode).unwrap_or(RunMode::Rule);
-            if let Some(mut cfg) = maybe_cfg {
-                if cfg.secret.as_deref().unwrap_or("").trim().is_empty() {
-                    cfg.secret = prev_secret;
-                    cfg.is_ephemeral_secret = prev_is_ephemeral;
-                }
-                if let Err(err) = engine
-                    .activate_profile_config_with_selections(cfg, Some(&meta.selected_groups))
-                    .await
-                {
-                    mgr.restore_checkpoint(checkpoint);
-                    let safe_err = crate::config::uri::redact_sensitive_text(&err.to_string());
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(serde_json::json!({
-                            "message": format!("profile activation failed and was rolled back: {safe_err}")
-                        })),
-                    )
-                        .into_response();
-                }
-            }
+    match crate::profile::transaction::create_profile_transactional(&engine, &mgr, spec).await {
+        Ok(created) => {
+            let meta = created.profile;
+            let mode_for_warn = created.config.mode;
             engine.hub().push_log(
                 "info",
                 format!(
@@ -2911,8 +2939,9 @@ async fn post_create_profile_api(
                     meta.name, meta.proxy_count
                 ),
             );
-            if let Some(ref rep) = rule_sanitization
-                && let Some(warn_msg) = rep.warning_summary(mode_for_warn)
+            if let Some(warn_msg) = created
+                .compatibility_report
+                .warning_summary(mode_for_warn)
             {
                 engine
                     .hub()
@@ -2922,21 +2951,19 @@ async fn post_create_profile_api(
                 StatusCode::CREATED,
                 Json(serde_json::json!({
                     "profile": meta,
-                    "skipped-unsupported": skipped_unsupported,
-                    "rule-sanitization": rule_sanitization,
+                    "compatibility-report": created.compatibility_report,
+                    "skipped-unsupported": created.compatibility_report.skipped_proxies,
+                    "rule-sanitization": created.rule_sanitization,
                     "snapshot": mgr.snapshot(),
                 })),
             )
                 .into_response()
         }
-        Err(e) => {
-            mgr.restore_checkpoint(checkpoint);
-            (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "message": crate::config::uri::redact_sensitive_text(&e.to_string()) })),
-            )
-                .into_response()
-        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "message": crate::config::uri::redact_sensitive_text(&e.to_string()) })),
+        )
+            .into_response(),
     }
 }
 
@@ -2955,53 +2982,52 @@ async fn put_activate_profile_api(
         }
     };
 
-    let prev_snap = engine.config_snapshot();
-    let prev_is_ephemeral = prev_snap.is_ephemeral_secret;
-    let prev_secret = prev_snap.secret.filter(|s| !s.trim().is_empty());
-    let checkpoint = mgr.capture_checkpoint();
-
-    match mgr.set_active_profile(&id) {
-        Ok(mut cfg) => {
-            if cfg.secret.as_deref().unwrap_or("").trim().is_empty() {
-                cfg.secret = prev_secret;
-                cfg.is_ephemeral_secret = prev_is_ephemeral;
-            }
-            let sel = mgr.active_selected_groups();
-            match engine
-                .activate_profile_config_with_selections(cfg, Some(&sel))
-                .await
-            {
-                Ok(()) => {
-                    engine
-                        .hub()
-                        .push_log("info", format!("Activated profile '{id}'"));
-                    (StatusCode::OK, Json(mgr.snapshot())).into_response()
-                }
-                Err(e) => {
-                    mgr.restore_checkpoint(checkpoint);
-                    (
-                        StatusCode::BAD_REQUEST,
-                        Json(serde_json::json!({ "message": crate::config::uri::redact_sensitive_text(&e.to_string()) })),
-                    )
-                        .into_response()
-                }
-            }
+    match crate::profile::transaction::activate_profile_transactional(&engine, &mgr, &id).await {
+        Ok(_) => {
+            engine
+                .hub()
+                .push_log("info", format!("Activated profile '{id}'"));
+            (StatusCode::OK, Json(mgr.snapshot())).into_response()
         }
-        Err(e) => {
-            mgr.restore_checkpoint(checkpoint);
-            (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "message": crate::config::uri::redact_sensitive_text(&e.to_string()) })),
-            )
-                .into_response()
-        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "message": crate::config::uri::redact_sensitive_text(&e.to_string()) })),
+        )
+            .into_response(),
     }
+}
+
+#[derive(Default, Deserialize)]
+struct RefreshProfileReq {
+    #[serde(default, alias = "strict-compat")]
+    strict_compat: bool,
 }
 
 async fn post_refresh_profile_api(
     State(engine): State<Arc<ProxyEngine>>,
     Path(id): Path<String>,
+    body: axum::body::Bytes,
 ) -> Response {
+    let req = if body.is_empty() || body.iter().all(|b| b.is_ascii_whitespace()) {
+        RefreshProfileReq::default()
+    } else {
+        match serde_json::from_slice::<RefreshProfileReq>(&body) {
+            Ok(r) => r,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "message": format!(
+                            "invalid refresh request body: {}",
+                            crate::config::uri::redact_sensitive_text(&e.to_string())
+                        )
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    };
+
     let mgr = match ensure_profile_manager(&engine) {
         Ok(m) => m,
         Err(e) => {
@@ -3013,37 +3039,24 @@ async fn post_refresh_profile_api(
         }
     };
 
-    let prev_cfg_opt = mgr.load_profile_config_by_id(&id);
-    let prev_snap = engine.config_snapshot();
-    let prev_is_ephemeral = prev_snap.is_ephemeral_secret;
-    let prev_secret = prev_snap.secret.filter(|s| !s.trim().is_empty());
-    let checkpoint = mgr.capture_checkpoint();
-
-    match mgr.refresh_subscription_with_report(&id).await {
-        Ok((meta, mut cfg, is_active, rule_sanitization)) => {
-            let diff_opt = prev_cfg_opt
+    match crate::profile::transaction::refresh_profile_transactional(
+        &engine,
+        &mgr,
+        &id,
+        req.strict_compat,
+    )
+    .await
+    {
+        Ok(res) => {
+            let meta = res.profile;
+            let cfg = res.config;
+            let diff_opt = res
+                .prev_config
                 .as_ref()
                 .map(|prev| crate::audit::diff_configs(prev, &cfg));
             let audit = crate::audit::audit_config(&cfg);
             let cfg_mode = cfg.mode;
 
-            if is_active && !engine.demo_info().enabled {
-                if cfg.secret.as_deref().unwrap_or("").trim().is_empty() {
-                    cfg.secret = prev_secret;
-                    cfg.is_ephemeral_secret = prev_is_ephemeral;
-                }
-                if let Err(e) = engine
-                    .activate_profile_config_with_selections(cfg, Some(&meta.selected_groups))
-                    .await
-                {
-                    mgr.restore_checkpoint(checkpoint);
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(serde_json::json!({ "message": crate::config::uri::redact_sensitive_text(&e.to_string()) })),
-                    )
-                        .into_response();
-                }
-            }
             engine.hub().push_log(
                 "info",
                 format!(
@@ -3051,9 +3064,7 @@ async fn post_refresh_profile_api(
                     meta.name, meta.proxy_count, audit.grade, audit.score
                 ),
             );
-            if let Some(ref rep) = rule_sanitization
-                && let Some(warn_msg) = rep.warning_summary(cfg_mode)
-            {
+            if let Some(warn_msg) = res.compatibility_report.warning_summary(cfg_mode) {
                 engine
                     .hub()
                     .push_log("warn", format!("[Profile '{}'] {warn_msg}", meta.name));
@@ -3062,7 +3073,9 @@ async fn post_refresh_profile_api(
                 StatusCode::OK,
                 Json(serde_json::json!({
                     "profile": meta,
-                    "rule-sanitization": rule_sanitization,
+                    "compatibility-report": res.compatibility_report,
+                    "skipped-unsupported": res.compatibility_report.skipped_proxies,
+                    "rule-sanitization": res.rule_sanitization,
                     "snapshot": mgr.snapshot(),
                     "diff": diff_opt,
                     "audit_score": audit.score,
@@ -3072,9 +3085,12 @@ async fn post_refresh_profile_api(
                 .into_response()
         }
         Err(e) => {
-            mgr.restore_checkpoint(checkpoint);
+            let status = match &e {
+                ProxyError::Config(_) => StatusCode::BAD_REQUEST,
+                _ => StatusCode::BAD_GATEWAY,
+            };
             (
-                StatusCode::BAD_GATEWAY,
+                status,
                 Json(serde_json::json!({ "message": crate::config::uri::redact_sensitive_text(&e.to_string()) })),
             )
                 .into_response()
@@ -3268,67 +3284,38 @@ async fn put_profile_raw_yaml_api(
         }
     };
 
-    let Some(prev_cfg) = mgr.load_profile_config_by_id(&id) else {
+    if mgr.load_profile_config_by_id(&id).is_none() {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "message": format!("profile '{id}' not found") })),
         )
             .into_response();
-    };
-
-    if mgr.active_profile_id() == id && !engine.demo_info().enabled {
-        let checkpoint = mgr.capture_checkpoint();
-        return match engine.reload_yaml(&req.payload).await {
-            Ok(()) => (StatusCode::OK, Json(mgr.snapshot())).into_response(),
-            Err(ProxyError::Routing(msg)) => {
-                mgr.restore_checkpoint(checkpoint);
-                (
-                    StatusCode::FORBIDDEN,
-                    Json(serde_json::json!({ "message": crate::config::uri::redact_sensitive_text(&msg) })),
-                )
-                    .into_response()
-            }
-            Err(e) => {
-                mgr.restore_checkpoint(checkpoint);
-                (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({ "message": crate::config::uri::redact_sensitive_text(&e.to_string()) })),
-                )
-                    .into_response()
-            }
-        };
     }
 
-    let mut parsed = match ClashConfig::from_yaml_str_unchecked(&req.payload) {
-        Ok(c) => c,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({
-                    "message": crate::config::uri::redact_sensitive_text(&e.to_string())
-                })),
-            )
-                .into_response();
-        }
-    };
-    parsed.restore_redacted_from(&prev_cfg);
-    parsed.normalize_secret();
-    if let Err(e) = parsed.validate() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "message": crate::config::uri::redact_sensitive_text(&e.to_string())
-            })),
-        )
-            .into_response();
-    }
-    match mgr.persist_profile_yaml(&id, &parsed, None, None) {
+    let was_active = mgr.active_profile_id() == id && !engine.demo_info().enabled;
+    match crate::profile::transaction::save_profile_yaml_transactional(
+        &engine,
+        &mgr,
+        &id,
+        &req.payload,
+    )
+    .await
+    {
         Ok(_) => {
-            engine
-                .hub()
-                .push_log("info", format!("Saved raw YAML for profile '{id}'"));
+            if !was_active {
+                engine
+                    .hub()
+                    .push_log("info", format!("Saved raw YAML for profile '{id}'"));
+            }
             (StatusCode::OK, Json(mgr.snapshot())).into_response()
         }
+        Err(ProxyError::Routing(msg)) => (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "message": crate::config::uri::redact_sensitive_text(&msg)
+            })),
+        )
+            .into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
@@ -5028,6 +5015,7 @@ rules:
                 subscription_url: None,
                 auto_update_interval_secs: None,
                 activate: true,
+                strict_compat: false,
             })
             .await
             .unwrap();
@@ -5039,6 +5027,7 @@ rules:
                 subscription_url: None,
                 auto_update_interval_secs: None,
                 activate: false,
+                strict_compat: false,
             })
             .await
             .unwrap();
@@ -6901,6 +6890,218 @@ rules:
         {
             assert_eq!(proxy_sel.as_str(), Some("HK (Fast) [VIP]"));
         }
+
+        let _ = stop_tx.send(true);
+        let _ = server_handle.await;
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn import_and_refresh_api_return_compatibility_report_enforce_strict_compat_and_preserve_last_error()
+     {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_rustls::TlsAcceptor;
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rc-api-compat-strict-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let (server_tls_cfg, ca_der) = crate::crypto::tls::generate_self_signed_server_config(
+            &["localhost".into(), "127.0.0.1".into()],
+            &[],
+        )
+        .unwrap();
+        let acceptor = TlsAcceptor::from(server_tls_cfg);
+        let sub_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sub_addr = sub_listener.local_addr().unwrap();
+
+        let mixed_sub_yaml = r#"
+mode: Rule
+proxies:
+  - name: Good-HK
+    type: socks5
+    server: 127.0.0.1
+    port: 11080
+  - name: Bad-SSR
+    type: ssr
+    server: ssr.example.com
+    port: 8388
+    password: secret-ssr-password
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies: [Good-HK, DIRECT]
+  - name: US-Only
+    type: select
+    proxies: [Bad-SSR]
+  - name: Hop-Relay
+    type: relay
+    proxies: [Good-HK]
+rule-providers:
+  bin_mrs:
+    type: http
+    behavior: domain
+    format: mrs
+    url: https://example.com/list.mrs
+rules:
+  - DOMAIN-SUFFIX,bank.us,Bad-SSR
+  - RULE-SET,bin_mrs,PROXY
+  - MATCH,PROXY
+"#;
+        let served_body = Arc::new(parking_lot::RwLock::new(mixed_sub_yaml.to_string()));
+        let served_body_bg = Arc::clone(&served_body);
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = sub_listener.accept().await {
+                let acc = acceptor.clone();
+                let body = served_body_bg.read().clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acc.accept(tcp).await else {
+                        return;
+                    };
+                    let mut req_buf = [0u8; 2048];
+                    let _ = tls.read(&mut req_buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/yaml; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = tls.write_all(resp.as_bytes()).await;
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+
+        let starter_yaml = "mixed-port: 0\nmode: rule\ndns:\n  enable: false\nproxies: []\nrules:\n  - MATCH,DIRECT\n";
+        let cfg = ClashConfig::from_yaml_str(starter_yaml).unwrap();
+        let prof_mgr = crate::profile::ProfileManager::open_or_init_with_ca(&tmp_dir, vec![ca_der])
+            .expect("init profile manager with test CA");
+        let engine = ProxyEngine::start_with_state_dir(cfg, tmp_dir.clone())
+            .await
+            .expect("start engine");
+        engine.attach_profile_manager(Arc::clone(&prof_mgr));
+
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (bound, server_handle) = spawn_api_server("127.0.0.1:0", Arc::clone(&engine), stop_rx)
+            .await
+            .expect("spawn api server");
+
+        let send_post = |path: String, body_json: Option<String>| async move {
+            let mut conn = TcpStream::connect(bound).await.unwrap();
+            let req = match body_json {
+                Some(b) => format!(
+                    "POST {path} HTTP/1.1\r\nHost: {bound}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                    b.len()
+                ),
+                None => format!(
+                    "POST {path} HTTP/1.1\r\nHost: {bound}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                ),
+            };
+            conn.write_all(req.as_bytes()).await.unwrap();
+            let mut raw = Vec::new();
+            conn.read_to_end(&mut raw).await.unwrap();
+            let text = String::from_utf8_lossy(&raw).to_string();
+            let (head, body) = text.split_once("\r\n\r\n").unwrap();
+            let status: u16 = head
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(body).unwrap();
+            (status, parsed)
+        };
+
+        let sub_url = format!("https://localhost:{}/sub", sub_addr.port());
+
+        // 1. POST /profiles/import with `strict-compat: true` must reject (400) with actionable error!
+        let strict_import_body = serde_json::json!({
+            "uris": sub_url,
+            "apply": true,
+            "profile_name": "StrictSub",
+            "strict-compat": true
+        })
+        .to_string();
+        let (st_strict, json_strict) =
+            send_post("/profiles/import".to_string(), Some(strict_import_body)).await;
+        assert_eq!(
+            st_strict, 400,
+            "strict-compat import must fail: {json_strict}"
+        );
+        assert!(
+            json_strict["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Strict compatibility mode rejected")
+        );
+
+        // 2. POST /profiles/import with default safe compat succeeds (200) and returns full `compatibility-report`!
+        let safe_import_body = serde_json::json!({
+            "uris": sub_url,
+            "apply": true,
+            "profile_name": "SafeSub",
+            "strict-compat": false
+        })
+        .to_string();
+        let (st_ok, json_ok) =
+            send_post("/profiles/import".to_string(), Some(safe_import_body)).await;
+        assert_eq!(st_ok, 200, "safe compat import must succeed: {json_ok}");
+        let compat = &json_ok["compatibility-report"];
+        assert_eq!(compat["skipped_proxies"].as_array().unwrap().len(), 1);
+        assert_eq!(compat["emptied_groups"].as_array().unwrap().len(), 1);
+        assert_eq!(compat["emptied_groups"][0]["fallback"], "REJECT");
+        assert_eq!(compat["rewritten_rules"].as_array().unwrap().len(), 1);
+        assert_eq!(compat["rewritten_rules"][0]["rewritten_target"], "REJECT");
+        assert_eq!(compat["pruned_rule_providers"].as_array().unwrap().len(), 1);
+        assert_eq!(compat["downgraded_groups"].as_array().unwrap().len(), 1);
+        assert_eq!(compat["filtered_rule_count"], 1);
+
+        let sub_id = json_ok["active-profile-id"].as_str().unwrap().to_string();
+
+        // 3. POST /profiles/{id}/refresh with empty body returns full `compatibility-report` + `skipped-unsupported`!
+        let (st_ref, json_ref) = send_post(format!("/profiles/{sub_id}/refresh"), None).await;
+        assert_eq!(st_ref, 200, "bodyless refresh must succeed: {json_ref}");
+        assert_eq!(json_ref["skipped-unsupported"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            json_ref["compatibility-report"]["emptied_groups"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(json_ref["profile"]["last_skipped_count"], 1);
+        assert_eq!(json_ref["profile"]["last_emptied_group_count"], 1);
+        assert_eq!(json_ref["profile"]["last_pruned_provider_count"], 1);
+        assert_eq!(json_ref["profile"]["last_rewritten_rule_count"], 1);
+        assert_eq!(json_ref["profile"]["last_downgraded_group_count"], 1);
+        assert_eq!(json_ref["profile"]["last_filtered_rule_count"], 1);
+
+        // 4. POST /profiles/{id}/refresh with `{"strict-compat": true}` fails (400) AND preserves `last_error` in index!
+        let (st_ref_strict, json_ref_strict) = send_post(
+            format!("/profiles/{sub_id}/refresh"),
+            Some(r#"{"strict-compat": true}"#.to_string()),
+        )
+        .await;
+        assert_eq!(
+            st_ref_strict, 400,
+            "strict-compat refresh must reject: {json_ref_strict}"
+        );
+        let snap_after = prof_mgr.snapshot();
+        let sub_meta = snap_after.profiles.iter().find(|p| p.id == sub_id).unwrap();
+        assert!(
+            sub_meta
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("Strict compatibility mode rejected")),
+            "failed HTTP refresh must persist last_error without erasing it: {:?}",
+            sub_meta.last_error
+        );
 
         let _ = stop_tx.send(true);
         let _ = server_handle.await;

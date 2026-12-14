@@ -104,6 +104,7 @@ import io.github.rustclashlabs.rustclash.ui.theme.RustClashBrandIcon
 import io.github.rustclashlabs.rustclash.ui.theme.RustClashExtendedColors
 import io.github.rustclashlabs.rustclash.ui.theme.TrafficWaveformGraph
 import io.github.rustclashlabs.rustclash.ui.theme.landmarkCaptionFor
+import io.github.rustclashlabs.rustclash.vpn.NetworkHealthState
 import io.github.rustclashlabs.rustclash.vpn.VpnLifecycleState
 import java.util.Locale
 
@@ -181,8 +182,10 @@ fun HomeScreen(
         state.effectiveOutbound != "DIRECT" &&
         state.effectiveOutbound != "REJECT"
     val isProbingLatency = state.isTestingAllDelays || state.testingNodeName == state.effectiveOutbound
+    val hasHealthOverlay = isConnected && state.networkHealthState != NetworkHealthState.HEALTHY
     val hasAlertOverlay = !(state.lastError ?: state.lockdownWarning).isNullOrBlank() ||
-        (state.debugLog.enabled && state.debugLog.activeAnomaly != null)
+        (state.debugLog.enabled && state.debugLog.activeAnomaly != null) ||
+        hasHealthOverlay
 
     BoxWithConstraints(
         modifier = Modifier
@@ -552,6 +555,8 @@ fun HomeScreen(
                         onNavigateToNodes()
                     }
                 },
+                onOpenDiagnostics = { onNavigateToRules(1) },
+                onOpenSiteDiagnosis = { onNavigateToRules(2) },
             )
         }
     }
@@ -987,9 +992,12 @@ private fun HeroControlCard(
     noSavedNodes: Boolean,
     onToggleVpn: () -> Unit,
     onNodeAreaClick: () -> Unit,
+    onOpenDiagnostics: () -> Unit = {},
+    onOpenSiteDiagnosis: () -> Unit = {},
 ) {
     val extColors = LocalRustClashColors.current
     val haptic = LocalHapticFeedback.current
+    val activeHealth = if (isConnected) state.networkHealthState else NetworkHealthState.HEALTHY
 
     // Only pulse during active connect/disconnect transitions; steady state stays 0 Hz.
     val transitionScale = if (isTransitioning) {
@@ -1041,7 +1049,13 @@ private fun HeroControlCard(
         MaterialTheme.colorScheme.onSurfaceVariant
     }
     val statusDotColor = when {
-        isConnected -> Color(0xFF86EFAC)
+        isConnected -> when (activeHealth) {
+            NetworkHealthState.HEALTHY -> Color(0xFF86EFAC)
+            NetworkHealthState.CHECKING -> Color(0xFFFDE68A)
+            NetworkHealthState.DEGRADED_PROXY -> Color(0xFFFBBF24)
+            NetworkHealthState.NO_INTERNET -> Color(0xFFFCA5A5)
+            NetworkHealthState.TUN_ERROR -> Color(0xFFF87171)
+        }
         isErrorState -> extColors.danger
         isTransitioning -> extColors.amber
         else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.48f)
@@ -1204,6 +1218,25 @@ private fun HeroControlCard(
                 }
             }
 
+            if (isConnected && activeHealth != NetworkHealthState.HEALTHY) {
+                Spacer(modifier = Modifier.height(10.dp))
+                HeroNetworkHealthBanner(
+                    healthState = activeHealth,
+                    onClick = when (activeHealth) {
+                        NetworkHealthState.DEGRADED_PROXY -> onNodeAreaClick
+                        NetworkHealthState.NO_INTERNET -> onOpenDiagnostics
+                        NetworkHealthState.TUN_ERROR -> onOpenDiagnostics
+                        NetworkHealthState.CHECKING -> null
+                        NetworkHealthState.HEALTHY -> null
+                    },
+                    onSecondaryAction = if (activeHealth == NetworkHealthState.DEGRADED_PROXY) {
+                        onOpenSiteDiagnosis
+                    } else {
+                        null
+                    },
+                )
+            }
+
             Spacer(modifier = Modifier.height(12.dp))
 
             // Integrated frosted telemetry footer strip
@@ -1254,6 +1287,124 @@ private fun HeroControlCard(
                         maxLines = 1,
                     )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HeroNetworkHealthBanner(
+    healthState: NetworkHealthState,
+    onClick: (() -> Unit)?,
+    onSecondaryAction: (() -> Unit)? = null,
+) {
+    val isSevere = healthState == NetworkHealthState.TUN_ERROR || healthState == NetworkHealthState.NO_INTERNET
+    val bannerBg = when (healthState) {
+        NetworkHealthState.TUN_ERROR -> Color(0xFF991B1B).copy(alpha = 0.84f)
+        NetworkHealthState.NO_INTERNET -> Color(0xFF9A3412).copy(alpha = 0.80f)
+        NetworkHealthState.DEGRADED_PROXY -> Color(0xFF92400E).copy(alpha = 0.82f)
+        NetworkHealthState.CHECKING -> Color.Black.copy(alpha = 0.24f)
+        NetworkHealthState.HEALTHY -> Color.Transparent
+    }
+    val borderColor = when (healthState) {
+        NetworkHealthState.TUN_ERROR -> Color(0xFFFCA5A5).copy(alpha = 0.55f)
+        NetworkHealthState.NO_INTERNET -> Color(0xFFFDBA74).copy(alpha = 0.52f)
+        NetworkHealthState.DEGRADED_PROXY -> Color(0xFFFDE68A).copy(alpha = 0.52f)
+        NetworkHealthState.CHECKING -> Color.White.copy(alpha = 0.24f)
+        NetworkHealthState.HEALTHY -> Color.Transparent
+    }
+    val accentTint = when (healthState) {
+        NetworkHealthState.TUN_ERROR -> Color(0xFFFECACA)
+        NetworkHealthState.NO_INTERNET -> Color(0xFFFED7AA)
+        NetworkHealthState.DEGRADED_PROXY -> Color(0xFFFEF08A)
+        NetworkHealthState.CHECKING -> Color.White.copy(alpha = 0.90f)
+        NetworkHealthState.HEALTHY -> Color.White
+    }
+    val headline = when (healthState) {
+        NetworkHealthState.DEGRADED_PROXY -> "当前节点异常"
+        NetworkHealthState.NO_INTERNET -> "底层网络无连接"
+        NetworkHealthState.TUN_ERROR -> "TUN 通道异常，点击诊断或重连"
+        NetworkHealthState.CHECKING -> "网络校验中..."
+        NetworkHealthState.HEALTHY -> return
+    }
+    val hint = when (healthState) {
+        NetworkHealthState.DEGRADED_PROXY -> "底层网络正常 · 点击切换可用节点"
+        NetworkHealthState.NO_INTERNET -> "请检查 Wi-Fi/蜂窝网络或认证页面"
+        NetworkHealthState.TUN_ERROR -> "点击查看诊断记录，或点右侧按钮重连"
+        NetworkHealthState.CHECKING -> "正在确认底层链路与代理通道状态"
+        NetworkHealthState.HEALTHY -> return
+    }
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier),
+        shape = RoundedCornerShape(12.dp),
+        color = bannerBg,
+        border = BorderStroke(0.8.dp, borderColor),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (healthState == NetworkHealthState.CHECKING) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(14.dp),
+                    strokeWidth = 1.8.dp,
+                    color = accentTint,
+                )
+            } else {
+                Icon(
+                    imageVector = if (isSevere) Icons.Rounded.ErrorOutline else Icons.Rounded.WarningAmber,
+                    contentDescription = null,
+                    tint = accentTint,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = headline,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = hint,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White.copy(alpha = 0.84f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (onSecondaryAction != null) {
+                Surface(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(onClick = onSecondaryAction),
+                    shape = RoundedCornerShape(8.dp),
+                    color = Color.White.copy(alpha = 0.16f),
+                ) {
+                    Text(
+                        text = "诊断",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color.White,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
+                }
+            } else if (onClick != null) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                    contentDescription = null,
+                    tint = Color.White.copy(alpha = 0.78f),
+                    modifier = Modifier.size(16.dp),
+                )
             }
         }
     }

@@ -1233,7 +1233,12 @@ internal fun RustClashAppScaffold(
                                 viewModel.activateProfile(profileId)
                                 onReconcileAsyncMutationDemoExit()
                             },
-                            onRefreshProfile = viewModel::refreshProfileSubscription,
+                            onRefreshProfile = { profileId ->
+                                viewModel.refreshProfileSubscription(profileId, strictCompat = false)
+                            },
+                            onRefreshProfileStrict = { profileId ->
+                                viewModel.refreshProfileSubscription(profileId, strictCompat = true)
+                            },
                             onDeleteProfile = viewModel::deleteProfile,
                             onRenameProfile = viewModel::renameProfile,
                             onUpdateProfileAutoUpdate = viewModel::updateProfileAutoUpdate,
@@ -1300,12 +1305,13 @@ internal fun RustClashAppScaffold(
                 editingNode = null
                 showNodeEditor = true
             },
-            onSubmitImportDetailed = { payload, dedup, autoSel, subSecs ->
+            onSubmitImportWithStrict = { payload, dedup, autoSel, subSecs, strictCompat ->
                 viewModel.importUnifiedPayload(
                     rawPayload = payload,
                     deduplicate = dedup,
                     autoSelect = autoSel,
                     subscriptionAutoUpdateSecs = subSecs,
+                    strictCompat = strictCompat,
                     onSuccess = {
                         if (autoSel) onExitDemoModeSync() else onReconcileAsyncMutationDemoExit()
                         viewModel.clearModalError()

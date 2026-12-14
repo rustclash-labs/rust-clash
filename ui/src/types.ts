@@ -163,6 +163,12 @@ export interface ProfileMetadata {
   group_count?: number;
   manual_proxy_count?: number;
   last_skipped_count?: number;
+  last_filtered_rule_count?: number;
+  last_emptied_group_count?: number;
+  last_pruned_provider_count?: number;
+  last_rewritten_rule_count?: number;
+  last_downgraded_group_count?: number;
+  match_only_fallback_target?: string | null;
   selected_groups?: Record<string, string>;
 }
 
@@ -180,6 +186,7 @@ export interface CreateProfileSpec {
   subscription_url?: string;
   auto_update_interval_secs?: number;
   activate?: boolean;
+  strict_compat?: boolean;
 }
 
 export interface WsTransportOptions {
@@ -332,6 +339,63 @@ export interface SkippedProxyEntry {
   reason: string;
 }
 
+export interface PrunedRuleProvider {
+  name: string;
+  provider_type: string;
+  format: string;
+  reason: string;
+}
+
+export type EmptiedGroupReason =
+  | "skipped-nodes"
+  | "empty-filter"
+  | "cycle-break"
+  | "dangling-references";
+
+export interface EmptiedGroupEntry {
+  name: string;
+  reason: EmptiedGroupReason | string;
+  fallback: string;
+  detail: string;
+}
+
+export interface RewrittenRuleEntry {
+  original_rule: string;
+  original_target: string;
+  rewritten_target: string;
+  reason: string;
+}
+
+export interface DowngradedGroupEntry {
+  name: string;
+  original_type: string;
+  mapped_type: string;
+  reason: string;
+}
+
+export interface RuleSanitizationReport {
+  input_rule_count: number;
+  kept_rule_count: number;
+  filtered_rule_count: number;
+  synthesized_match_fallback?: boolean;
+  match_only_fallback: boolean;
+  match_fallback_target?: string | null;
+}
+
+export interface CompatibilityReport {
+  skipped_proxies?: SkippedProxyEntry[];
+  pruned_rule_providers?: PrunedRuleProvider[];
+  emptied_groups?: EmptiedGroupEntry[];
+  rewritten_rules?: RewrittenRuleEntry[];
+  downgraded_groups?: DowngradedGroupEntry[];
+  input_rule_count?: number;
+  kept_rule_count?: number;
+  filtered_rule_count?: number;
+  synthesized_match_fallback?: boolean;
+  match_only_fallback?: boolean;
+  match_only_fallback_target?: string | null;
+}
+
 export interface ImportNodesResponse {
   applied: boolean;
   "input-kind"?: string;
@@ -339,6 +403,8 @@ export interface ImportNodesResponse {
   "added-nodes"?: string[];
   "skipped-duplicates"?: number;
   "skipped-unsupported"?: SkippedProxyEntry[];
+  "rule-sanitization"?: RuleSanitizationReport | null;
+  "compatibility-report"?: CompatibilityReport | null;
   "total-nodes"?: number;
   "selected-groups"?: Record<string, string>;
   "effective-outbound"?: EffectiveOutboundSummary;

@@ -1,6 +1,7 @@
 package io.github.rustclashlabs.rustclash.ui.model
 
 import io.github.rustclashlabs.rustclash.vpn.DebugLogSummaryUi
+import io.github.rustclashlabs.rustclash.vpn.NetworkHealthState
 import io.github.rustclashlabs.rustclash.vpn.NodeImportSupport
 import io.github.rustclashlabs.rustclash.vpn.PerAppMode
 import io.github.rustclashlabs.rustclash.vpn.VpnLifecycleState
@@ -365,6 +366,66 @@ data class SkippedProtocolGroupUi(
     val sampleReason: String,
 )
 
+data class SkippedProxyEntryUi(
+    val name: String,
+    val protocol: String,
+    val reason: String,
+)
+
+data class PrunedRuleProviderUi(
+    val name: String,
+    val providerType: String,
+    val format: String,
+    val reason: String,
+)
+
+data class EmptiedGroupUi(
+    val name: String,
+    val reason: String,
+    val fallback: String,
+    val detail: String,
+)
+
+data class RewrittenRuleUi(
+    val originalRule: String,
+    val originalTarget: String,
+    val rewrittenTarget: String,
+    val reason: String,
+)
+
+data class DowngradedGroupUi(
+    val name: String,
+    val originalType: String,
+    val mappedType: String,
+    val reason: String,
+    val strictViolation: Boolean = false,
+)
+
+data class CompatibilityReportUi(
+    val skippedProxies: List<SkippedProxyEntryUi> = emptyList(),
+    val prunedRuleProviders: List<PrunedRuleProviderUi> = emptyList(),
+    val emptiedGroups: List<EmptiedGroupUi> = emptyList(),
+    val rewrittenRules: List<RewrittenRuleUi> = emptyList(),
+    val downgradedGroups: List<DowngradedGroupUi> = emptyList(),
+    val inputRuleCount: Int = 0,
+    val keptRuleCount: Int = 0,
+    val filteredRuleCount: Int = 0,
+    val synthesizedMatchFallback: Boolean = false,
+    val matchOnlyFallback: Boolean = false,
+    val matchOnlyFallbackTarget: String? = null,
+    val warningSummary: String? = null,
+) {
+    val hasIssues: Boolean
+        get() = skippedProxies.isNotEmpty() ||
+            prunedRuleProviders.isNotEmpty() ||
+            emptiedGroups.isNotEmpty() ||
+            rewrittenRules.isNotEmpty() ||
+            downgradedGroups.isNotEmpty() ||
+            filteredRuleCount > 0 ||
+            matchOnlyFallback ||
+            !matchOnlyFallbackTarget.isNullOrBlank()
+}
+
 data class ProfileOpSummaryUi(
     val isRefresh: Boolean,
     val profileName: String,
@@ -382,7 +443,11 @@ data class ProfileOpSummaryUi(
     val auditScore: Int? = null,
     val newlyInsecureCount: Int = 0,
     val manualProtectedCount: Int = 0,
-)
+    val compatibilityReport: CompatibilityReportUi = CompatibilityReportUi(),
+) {
+    val hasCompatibilityIssues: Boolean
+        get() = skippedUnsupportedTotal > 0 || compatibilityReport.hasIssues
+}
 
 data class ProfileUiItem(
     val id: String,
@@ -401,9 +466,37 @@ data class ProfileUiItem(
     val expireUnixSecs: Long?,
     val manualProxyCount: Int = 0,
     val autoUpdateIntervalSecs: Long? = null,
+    val lastSkippedCount: Int = 0,
+    val lastFilteredRuleCount: Int = 0,
+    val lastEmptiedGroupCount: Int = 0,
+    val lastPrunedProviderCount: Int = 0,
+    val lastRewrittenRuleCount: Int = 0,
+    val lastDowngradedGroupCount: Int = 0,
+    val matchOnlyFallbackTarget: String? = null,
 ) {
     val isSubscription: Boolean
         get() = kind.contains("subscription", ignoreCase = true) || !subscriptionUrlRedacted.isNullOrBlank()
+
+    val hasCompatibilityWarnings: Boolean
+        get() = lastEmptiedGroupCount > 0 ||
+            lastSkippedCount > 0 ||
+            lastFilteredRuleCount > 0 ||
+            lastPrunedProviderCount > 0 ||
+            lastRewrittenRuleCount > 0 ||
+            lastDowngradedGroupCount > 0 ||
+            !matchOnlyFallbackTarget.isNullOrBlank()
+
+    val compatibilityWarningSummaryZh: String
+        get() = buildList {
+            if (lastEmptiedGroupCount > 0) add("空分组 $lastEmptiedGroupCount")
+            if (lastSkippedCount > 0) add("跳过节点 $lastSkippedCount")
+            if (lastFilteredRuleCount > 0) add("过滤规则 $lastFilteredRuleCount")
+            if (lastRewrittenRuleCount > 0) add("重写规则 $lastRewrittenRuleCount")
+            if (lastPrunedProviderCount > 0) add("移除规则集 $lastPrunedProviderCount")
+            if (lastDowngradedGroupCount > 0) add("降级分组 $lastDowngradedGroupCount")
+            val target = matchOnlyFallbackTarget?.trim()?.takeIf { it.isNotEmpty() }
+            if (target != null) add("仅兜底 MATCH,$target")
+        }.joinToString(" · ")
 }
 
 data class LiveTelemetryUi(
@@ -436,6 +529,7 @@ data class InstalledAppUi(
 data class AppUiState(
     val nativeLoaded: Boolean = true,
     val vpnState: VpnLifecycleState = VpnLifecycleState.DISCONNECTED,
+    val networkHealthState: NetworkHealthState = NetworkHealthState.HEALTHY,
     val lastError: String? = null,
     val lockdownWarning: String? = null,
     val telemetry: LiveTelemetryUi = LiveTelemetryUi(),
@@ -923,6 +1017,22 @@ object UiJsonParsers {
             } else {
                 null
             }
+            fun optCompatInt(camelKey: String, snakeKey: String): Int =
+                when {
+                    p.has(camelKey) && !p.isNull(camelKey) -> p.optInt(camelKey, 0).coerceAtLeast(0)
+                    p.has(snakeKey) && !p.isNull(snakeKey) -> p.optInt(snakeKey, 0).coerceAtLeast(0)
+                    else -> 0
+                }
+
+            fun optCompatString(camelKey: String, snakeKey: String): String? =
+                when {
+                    p.has(camelKey) && !p.isNull(camelKey) ->
+                        p.optString(camelKey).trim().takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+                    p.has(snakeKey) && !p.isNull(snakeKey) ->
+                        p.optString(snakeKey).trim().takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+                    else -> null
+                }
+
             list.add(
                 ProfileUiItem(
                     id = p.optString("id", ""),
@@ -949,6 +1059,13 @@ object UiJsonParsers {
                     },
                     manualProxyCount = p.optInt("manual_proxy_count", 0),
                     autoUpdateIntervalSecs = autoUpdateSecs,
+                    lastSkippedCount = optCompatInt("lastSkippedCount", "last_skipped_count"),
+                    lastFilteredRuleCount = optCompatInt("lastFilteredRuleCount", "last_filtered_rule_count"),
+                    lastEmptiedGroupCount = optCompatInt("lastEmptiedGroupCount", "last_emptied_group_count"),
+                    lastPrunedProviderCount = optCompatInt("lastPrunedProviderCount", "last_pruned_provider_count"),
+                    lastRewrittenRuleCount = optCompatInt("lastRewrittenRuleCount", "last_rewritten_rule_count"),
+                    lastDowngradedGroupCount = optCompatInt("lastDowngradedGroupCount", "last_downgraded_group_count"),
+                    matchOnlyFallbackTarget = optCompatString("matchOnlyFallbackTarget", "match_only_fallback_target"),
                 ),
             )
         }
@@ -1140,22 +1257,77 @@ object UiJsonParsers {
         )
     }
 
-    fun parseImportSummary(rawJson: String, profileName: String): ProfileOpSummaryUi? {
-        val obj = runCatching { JSONObject(rawJson) }.getOrNull() ?: return null
-        if (!obj.optBoolean("ok", false)) return null
-        val added = obj.optJSONArray("addedNodes")?.length() ?: obj.optInt("count", 0)
-        val total = obj.optInt("totalNodes", added)
-        val skippedDups = obj.optInt("skippedDuplicates", 0)
-        val skippedArr = obj.optJSONArray("skippedUnsupported")
+    private fun optNonBlankString(obj: JSONObject?, vararg keys: String): String? {
+        if (obj == null) return null
+        for (key in keys) {
+            if (obj.has(key) && !obj.isNull(key)) {
+                val raw = obj.optString(key).trim()
+                if (raw.isNotEmpty() && !raw.equals("null", ignoreCase = true)) {
+                    return raw
+                }
+            }
+        }
+        return null
+    }
+
+    private fun optFirstInt(primary: JSONObject?, fallback: JSONObject?, vararg keys: String): Int {
+        for (source in listOfNotNull(primary, fallback)) {
+            for (key in keys) {
+                if (source.has(key) && !source.isNull(key)) {
+                    return source.optInt(key, 0).coerceAtLeast(0)
+                }
+            }
+        }
+        return 0
+    }
+
+    private fun optFirstBool(primary: JSONObject?, fallback: JSONObject?, vararg keys: String): Boolean {
+        for (source in listOfNotNull(primary, fallback)) {
+            for (key in keys) {
+                if (source.has(key) && !source.isNull(key)) {
+                    return source.optBoolean(key, false)
+                }
+            }
+        }
+        return false
+    }
+
+    private fun parseCompatibilityReport(
+        root: JSONObject,
+    ): Triple<CompatibilityReportUi, Int, List<SkippedProtocolGroupUi>> {
+        val compatObj = root.optJSONObject("compatibilityReport")
+            ?: root.optJSONObject("compatibility_report")
+        val ruleSanObj = root.optJSONObject("ruleSanitization")
+            ?: root.optJSONObject("rule_sanitization")
+
+        val compatSkippedArr = compatObj?.optJSONArray("skippedProxies")
+            ?: compatObj?.optJSONArray("skipped_proxies")
+        val legacySkippedArr = root.optJSONArray("skippedUnsupported")
+            ?: root.optJSONArray("skipped_unsupported")
+        val skippedArr = when {
+            compatSkippedArr != null && compatSkippedArr.length() > 0 -> compatSkippedArr
+            legacySkippedArr != null -> legacySkippedArr
+            else -> compatSkippedArr
+        }
+
+        val skippedEntries = mutableListOf<SkippedProxyEntryUi>()
         val grouped = LinkedHashMap<String, Triple<Int, MutableList<String>, String>>()
-        var skippedTotal = 0
+        val skippedTotal: Int
         if (skippedArr != null) {
             skippedTotal = skippedArr.length()
             for (i in 0 until skippedArr.length()) {
                 val item = skippedArr.optJSONObject(i) ?: continue
-                val protoKey = item.optString("protocol", "unknown").trim().lowercase(Locale.ROOT).ifEmpty { "unknown" }
+                val protoRaw = item.optString("protocol", "unknown").trim()
+                val protoKey = protoRaw.lowercase(Locale.ROOT).ifEmpty { "unknown" }
                 val rawName = if (item.has("name") && !item.isNull("name")) item.optString("name").trim() else ""
                 val reason = NodeImportSupport.redactSecretsForUi(item.optString("reason", "当前版本暂不支持该协议"))
+                skippedEntries.add(
+                    SkippedProxyEntryUi(
+                        name = rawName.ifEmpty { "未命名节点" },
+                        protocol = prettyProtocolLabel(protoKey),
+                        reason = reason,
+                    ),
+                )
                 val current = grouped[protoKey]
                 if (current == null) {
                     val names = mutableListOf<String>()
@@ -1169,7 +1341,13 @@ object UiJsonParsers {
                 }
             }
         } else {
-            skippedTotal = obj.optInt("skippedUnsupported", 0)
+            skippedTotal = when {
+                root.has("skippedUnsupported") && !root.isNull("skippedUnsupported") ->
+                    root.optInt("skippedUnsupported", 0).coerceAtLeast(0)
+                root.has("skipped_unsupported") && !root.isNull("skipped_unsupported") ->
+                    root.optInt("skipped_unsupported", 0).coerceAtLeast(0)
+                else -> 0
+            }
         }
 
         val groupsUi = grouped.entries
@@ -1183,6 +1361,143 @@ object UiJsonParsers {
             }
             .sortedWith(compareByDescending<SkippedProtocolGroupUi> { it.count }.thenBy { it.protocolLabel })
 
+        val prunedProviders = mutableListOf<PrunedRuleProviderUi>()
+        val prunedArr = compatObj?.optJSONArray("prunedRuleProviders")
+            ?: compatObj?.optJSONArray("pruned_rule_providers")
+        if (prunedArr != null) {
+            for (i in 0 until prunedArr.length()) {
+                val p = prunedArr.optJSONObject(i) ?: continue
+                prunedProviders.add(
+                    PrunedRuleProviderUi(
+                        name = optNonBlankString(p, "name") ?: "rule-provider-${i + 1}",
+                        providerType = optNonBlankString(p, "providerType", "provider_type") ?: "unknown",
+                        format = optNonBlankString(p, "format") ?: "unknown",
+                        reason = NodeImportSupport.redactSecretsForUi(
+                            optNonBlankString(p, "reason") ?: "当前版本不支持该规则集格式",
+                        ),
+                    ),
+                )
+            }
+        }
+
+        val emptiedGroups = mutableListOf<EmptiedGroupUi>()
+        val emptiedArr = compatObj?.optJSONArray("emptiedGroups")
+            ?: compatObj?.optJSONArray("emptied_groups")
+        if (emptiedArr != null) {
+            for (i in 0 until emptiedArr.length()) {
+                val g = emptiedArr.optJSONObject(i) ?: continue
+                emptiedGroups.add(
+                    EmptiedGroupUi(
+                        name = optNonBlankString(g, "name") ?: "group-${i + 1}",
+                        reason = optNonBlankString(g, "reason") ?: "all_members_unsupported",
+                        fallback = optNonBlankString(g, "fallback") ?: "REJECT",
+                        detail = NodeImportSupport.redactSecretsForUi(
+                            optNonBlankString(g, "detail") ?: "所有成员均被跳过，已按 fail-closed 设为 REJECT",
+                        ),
+                    ),
+                )
+            }
+        }
+
+        val rewrittenRules = mutableListOf<RewrittenRuleUi>()
+        val rewrittenArr = compatObj?.optJSONArray("rewrittenRules")
+            ?: compatObj?.optJSONArray("rewritten_rules")
+        if (rewrittenArr != null) {
+            for (i in 0 until rewrittenArr.length()) {
+                val r = rewrittenArr.optJSONObject(i) ?: continue
+                rewrittenRules.add(
+                    RewrittenRuleUi(
+                        originalRule = NodeImportSupport.redactSecretsForUi(
+                            optNonBlankString(r, "originalRule", "original_rule") ?: "",
+                        ),
+                        originalTarget = optNonBlankString(r, "originalTarget", "original_target") ?: "",
+                        rewrittenTarget = optNonBlankString(r, "rewrittenTarget", "rewritten_target") ?: "REJECT",
+                        reason = NodeImportSupport.redactSecretsForUi(
+                            optNonBlankString(r, "reason") ?: "原目标已不可用",
+                        ),
+                    ),
+                )
+            }
+        }
+
+        val downgradedGroups = mutableListOf<DowngradedGroupUi>()
+        val downgradedArr = compatObj?.optJSONArray("downgradedGroups")
+            ?: compatObj?.optJSONArray("downgraded_groups")
+        if (downgradedArr != null) {
+            for (i in 0 until downgradedArr.length()) {
+                val d = downgradedArr.optJSONObject(i) ?: continue
+                downgradedGroups.add(
+                    DowngradedGroupUi(
+                        name = optNonBlankString(d, "name") ?: "group-${i + 1}",
+                        originalType = optNonBlankString(d, "originalType", "original_type") ?: "unknown",
+                        mappedType = optNonBlankString(d, "mappedType", "mapped_type") ?: "select",
+                        reason = NodeImportSupport.redactSecretsForUi(
+                            optNonBlankString(d, "reason") ?: "策略组类型已降级映射",
+                        ),
+                        strictViolation = optFirstBool(d, null, "strictViolation", "strict_violation"),
+                    ),
+                )
+            }
+        }
+
+        val inputRuleCount = optFirstInt(compatObj, ruleSanObj, "inputRuleCount", "input_rule_count")
+        val keptRuleCount = optFirstInt(compatObj, ruleSanObj, "keptRuleCount", "kept_rule_count")
+        val filteredRuleCount = optFirstInt(compatObj, ruleSanObj, "filteredRuleCount", "filtered_rule_count")
+        val synthesizedMatchFallback = optFirstBool(
+            compatObj,
+            ruleSanObj,
+            "synthesizedMatchFallback",
+            "synthesized_match_fallback",
+        )
+        val matchOnlyFallback = optFirstBool(
+            compatObj,
+            ruleSanObj,
+            "matchOnlyFallback",
+            "match_only_fallback",
+        )
+        val matchOnlyFallbackTarget = optNonBlankString(
+            compatObj,
+            "matchOnlyFallbackTarget",
+            "match_only_fallback_target",
+            "matchFallbackTarget",
+            "match_fallback_target",
+        ) ?: optNonBlankString(
+            ruleSanObj,
+            "matchFallbackTarget",
+            "match_fallback_target",
+            "matchOnlyFallbackTarget",
+            "match_only_fallback_target",
+        )
+        val warningSummary = (
+            optNonBlankString(compatObj, "warningSummary", "warning_summary")
+                ?: optNonBlankString(ruleSanObj, "warningSummary", "warning_summary")
+            )?.let(NodeImportSupport::redactSecretsForUi)
+
+        val report = CompatibilityReportUi(
+            skippedProxies = skippedEntries,
+            prunedRuleProviders = prunedProviders,
+            emptiedGroups = emptiedGroups,
+            rewrittenRules = rewrittenRules,
+            downgradedGroups = downgradedGroups,
+            inputRuleCount = inputRuleCount,
+            keptRuleCount = keptRuleCount,
+            filteredRuleCount = filteredRuleCount,
+            synthesizedMatchFallback = synthesizedMatchFallback,
+            matchOnlyFallback = matchOnlyFallback,
+            matchOnlyFallbackTarget = matchOnlyFallbackTarget,
+            warningSummary = warningSummary,
+        )
+        return Triple(report, skippedTotal, groupsUi)
+    }
+
+    fun parseImportSummary(rawJson: String, profileName: String): ProfileOpSummaryUi? {
+        val obj = runCatching { JSONObject(rawJson) }.getOrNull() ?: return null
+        if (!obj.optBoolean("ok", false)) return null
+        val added = obj.optJSONArray("addedNodes")?.length() ?: obj.optInt("count", 0)
+        val total = obj.optInt("totalNodes", added)
+        val skippedDups = obj.optInt("skippedDuplicates", 0)
+        val (compatReport, skippedTotal, groupsUi) = parseCompatibilityReport(obj)
+
         return ProfileOpSummaryUi(
             isRefresh = false,
             profileName = profileName.ifBlank { "当前配置" },
@@ -1191,6 +1506,7 @@ object UiJsonParsers {
             skippedDuplicates = skippedDups,
             skippedUnsupportedTotal = skippedTotal,
             skippedGroups = groupsUi,
+            compatibilityReport = compatReport,
         )
     }
 
@@ -1219,11 +1535,14 @@ object UiJsonParsers {
         val rulesPrev = diff?.optInt("rules_prev_count", ruleCount) ?: ruleCount
         val rulesNext = diff?.optInt("rules_next_count", ruleCount) ?: ruleCount
         val newlyInsecure = diff?.optJSONArray("newly_insecure_nodes")?.length() ?: 0
+        val (compatReport, skippedTotal, groupsUi) = parseCompatibilityReport(root)
 
         return ProfileOpSummaryUi(
             isRefresh = true,
             profileName = profileName,
             totalNodes = proxyCount,
+            skippedUnsupportedTotal = skippedTotal,
+            skippedGroups = groupsUi,
             diffAddedCount = diffAdded,
             diffRemovedCount = diffRemoved,
             diffChangedCount = diffChanged,
@@ -1233,6 +1552,7 @@ object UiJsonParsers {
             auditScore = auditScore,
             newlyInsecureCount = newlyInsecure,
             manualProtectedCount = manualCount,
+            compatibilityReport = compatReport,
         )
     }
 

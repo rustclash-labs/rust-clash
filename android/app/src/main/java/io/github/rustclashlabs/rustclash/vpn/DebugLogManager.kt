@@ -80,9 +80,11 @@ object DebugLogManager {
     internal const val ANOMALY_NOTIFICATION_ID = 19819
     internal const val AUTO_ANOMALY_COOLDOWN_MS = 15L * 60_000L
     internal const val HISTORICAL_EXIT_MAX_AGE_MS = 24L * 3_600_000L
+    internal const val CRASH_BREADCRUMB_MAX_AGE_MS = HISTORICAL_EXIT_MAX_AGE_MS
     internal const val HIGH_PRIVATE_RSS_THRESHOLD_BYTES = 256L * 1024L * 1024L
     internal const val CACHED_PROCESS_IMPORTANCE_THRESHOLD =
         ActivityManager.RunningAppProcessInfo.IMPORTANCE_CACHED
+    internal const val MAX_FAILED_CONNECTIONS_DISPLAY = 80
     private const val MAX_DISMISSED_ANOMALY_IDS = 32
 
     internal const val DEBUG_DIR_NAME = "debug_logs"
@@ -419,6 +421,8 @@ object DebugLogManager {
         isEthernet: Boolean,
         isValidated: Boolean,
         hasIpv6: Boolean,
+        resetApplied: Boolean? = null,
+        bindApplied: Boolean? = null,
     ) {
         val transport = when {
             isWifi -> "WIFI"
@@ -426,10 +430,34 @@ object DebugLogManager {
             isEthernet -> "ETHERNET"
             else -> "OTHER"
         }
+        val resetNote = if (resetApplied != null) " resetOk=$resetApplied" else ""
+        val bindNote = if (bindApplied != null) " bindOk=$bindApplied" else ""
         recordEvent(
             "NET_WAKE_SYNC",
-            "sleepMs=$screenOffDurationMs handle=$networkHandle transport=$transport validated=$isValidated ipv6=$hasIpv6",
+            "sleepMs=$screenOffDurationMs handle=$networkHandle transport=$transport validated=$isValidated ipv6=$hasIpv6$resetNote$bindNote",
         )
+    }
+
+    fun onUnderlyingNetworkResyncFailed(
+        reason: String,
+        networkHandle: Long,
+        resetApplied: Boolean? = null,
+        bindApplied: Boolean? = null,
+        attempt: Int = 1,
+        willRetry: Boolean = false,
+        error: String? = null,
+    ) {
+        val parts = ArrayList<String>(7)
+        parts.add("reason=$reason")
+        parts.add("handle=$networkHandle")
+        if (resetApplied != null) parts.add("resetOk=$resetApplied")
+        if (bindApplied != null) parts.add("bindOk=$bindApplied")
+        parts.add("attempt=$attempt")
+        parts.add("willRetry=$willRetry")
+        if (!error.isNullOrBlank()) {
+            parts.add("err=${NodeImportSupport.redactSecretsForUi(error).take(120)}")
+        }
+        recordEvent("NET_RESYNC_FAIL", parts.joinToString(" "))
     }
 
     fun recordEvent(category: String, detail: String) {
@@ -442,13 +470,55 @@ object DebugLogManager {
     fun currentWindowAgeMs(nowMs: Long = System.currentTimeMillis()): Long =
         synchronized(lock) { (nowMs - windowStartMs).coerceAtLeast(0L) }
 
+    internal fun computeCrashBreadcrumbAnomalyId(crashBreadcrumb: String): String {
+        val firstLine = NodeImportSupport.redactSecretsForUi(
+            crashBreadcrumb.lineSequence().firstOrNull()?.trim().orEmpty(),
+        ).take(80)
+        return "crash:${firstLine.ifEmpty { "jvm" }}"
+    }
+
+    internal fun readActiveCrashBreadcrumb(
+        dir: File,
+        nowMs: Long = System.currentTimeMillis(),
+        maxAgeMs: Long = CRASH_BREADCRUMB_MAX_AGE_MS,
+    ): String? {
+        val crashFile = File(dir, CRASH_BREADCRUMB_FILE)
+        if (!crashFile.isFile) return null
+        val lastMod = crashFile.lastModified()
+        if (lastMod > 0L && nowMs > lastMod && (nowMs - lastMod) > maxAgeMs) {
+            runCatching { crashFile.delete() }
+            return null
+        }
+        return runCatching { crashFile.readText(Charsets.UTF_8) }.getOrNull()
+    }
+
+    internal fun deleteCrashBreadcrumbFile(
+        dir: File,
+        acknowledgedId: String? = null,
+    ): Boolean {
+        val crashFile = File(dir, CRASH_BREADCRUMB_FILE)
+        if (!crashFile.isFile) return false
+        if (!acknowledgedId.isNullOrBlank() && acknowledgedId.startsWith("crash:")) {
+            val currentContent = runCatching { crashFile.readText(Charsets.UTF_8) }.getOrNull()
+            if (!currentContent.isNullOrBlank() && computeCrashBreadcrumbAnomalyId(currentContent) != acknowledgedId) {
+                return false
+            }
+        }
+        return runCatching { crashFile.delete() }.getOrDefault(false)
+    }
+
+    internal fun getDismissedAnomalyIds(context: Context): Set<String> {
+        val prefs = context.getSharedPreferences(RustClashVpnService.PREFS_VPN_SETTINGS, Context.MODE_PRIVATE)
+        return parseDismissedIdsJson(prefs.getString(KEY_DISMISSED_ANOMALY_IDS, null)).toSet()
+    }
+
     fun getStorageSummary(context: Context): DebugLogSummaryUi {
         val dir = File(context.filesDir, DEBUG_DIR_NAME)
         val enabled = isEnabled(context)
         if (enabled && getActiveAnomaly(context) == null) {
-            val crashBreadcrumb = File(dir, CRASH_BREADCRUMB_FILE)
-                .takeIf { it.isFile }
-                ?.let { runCatching { it.readText(Charsets.UTF_8) }.getOrNull() }
+            val nowMs = System.currentTimeMillis()
+            val crashBreadcrumb = readActiveCrashBreadcrumb(dir = dir, nowMs = nowMs)
+            val crashModMs = File(dir, CRASH_BREADCRUMB_FILE).takeIf { it.isFile }?.lastModified()
             val recentExits = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 Api30ExitInfoHelper.readRecentExitReasons(context)
             } else {
@@ -456,13 +526,15 @@ object DebugLogManager {
             }
             val startupAnomaly = evaluateSliceAnomalies(
                 trigger = "startup-check",
-                capturedAtMs = System.currentTimeMillis(),
+                capturedAtMs = nowMs,
                 sessionStartMs = 0L,
                 systemMeta = null,
                 nativeSnapshotRawJson = null,
                 crashBreadcrumb = crashBreadcrumb,
                 windowEvents = emptyList(),
                 recentProcessExitsOverride = recentExits,
+                dismissedAnomalyIds = getDismissedAnomalyIds(context),
+                crashBreadcrumbModifiedAtMs = crashModMs,
             )
             if (startupAnomaly != null) {
                 recordDetectedAnomalyIfUndismissed(
@@ -554,6 +626,14 @@ object DebugLogManager {
             editor.putString(KEY_DISMISSED_ANOMALY_IDS, updatedDismissed)
         }
         editor.apply()
+        if (current != null && (current.code == "JVM_CRASH_BREADCRUMB" || current.id.startsWith("crash:"))) {
+            runCatching {
+                deleteCrashBreadcrumbFile(
+                    dir = File(context.filesDir, DEBUG_DIR_NAME),
+                    acknowledgedId = current.id,
+                )
+            }
+        }
         cancelAnomalyNotification(context)
     }
 
@@ -711,34 +791,42 @@ object DebugLogManager {
         recentProcessExitsOverride: List<String>? = null,
         screenOnMs: Long = 0L,
         screenOffMs: Long = 0L,
+        dismissedAnomalyIds: Set<String> = emptySet(),
+        crashBreadcrumbModifiedAtMs: Long? = null,
     ): DebugAnomalyAlertUi? {
-        // 1. Uncaught JVM crash breadcrumb
-        if (!crashBreadcrumb.isNullOrBlank()) {
-            val firstLine = NodeImportSupport.redactSecretsForUi(
-                crashBreadcrumb.lineSequence().firstOrNull()?.trim().orEmpty(),
-            ).take(80)
-            val summaryLine = NodeImportSupport.redactSecretsForUi(
-                crashBreadcrumb.lineSequence().drop(1).firstOrNull { it.isNotBlank() }?.trim().orEmpty(),
-            ).take(80)
-            val detail = if (summaryLine.isNotEmpty()) {
-                "异常摘要：$summaryLine（点击一键导出脱敏日志分析）"
-            } else {
-                "已自动保存上次崩溃现场堆栈，点击一键导出脱敏日志供排查。"
+        // 1. Uncaught JVM crash breadcrumb (bounded by 24h TTL and dismissed-ID check so acknowledging
+        //    or aging out a crash breadcrumb never blinds Steps 2–9)
+        val crashExpired = crashBreadcrumbModifiedAtMs != null &&
+            crashBreadcrumbModifiedAtMs > 0L &&
+            capturedAtMs > crashBreadcrumbModifiedAtMs &&
+            (capturedAtMs - crashBreadcrumbModifiedAtMs) > CRASH_BREADCRUMB_MAX_AGE_MS
+        if (!crashBreadcrumb.isNullOrBlank() && !crashExpired) {
+            val crashId = computeCrashBreadcrumbAnomalyId(crashBreadcrumb)
+            if (crashId !in dismissedAnomalyIds) {
+                val summaryLine = NodeImportSupport.redactSecretsForUi(
+                    crashBreadcrumb.lineSequence().drop(1).firstOrNull { it.isNotBlank() }?.trim().orEmpty(),
+                ).take(80)
+                val detail = if (summaryLine.isNotEmpty()) {
+                    "异常摘要：$summaryLine（点击一键导出脱敏日志分析）"
+                } else {
+                    "已自动保存上次崩溃现场堆栈，点击一键导出脱敏日志供排查。"
+                }
+                return DebugAnomalyAlertUi(
+                    id = crashId,
+                    detectedAtMs = capturedAtMs,
+                    severity = "critical",
+                    code = "JVM_CRASH_BREADCRUMB",
+                    headlineZh = "捕获到上次异常闪退堆栈",
+                    detailZh = detail,
+                )
             }
-            return DebugAnomalyAlertUi(
-                id = "crash:${firstLine.ifEmpty { "jvm" }}",
-                detectedAtMs = capturedAtMs,
-                severity = "critical",
-                code = "JVM_CRASH_BREADCRUMB",
-                headlineZh = "捕获到上次异常闪退堆栈",
-                detailZh = detail,
-            )
         }
 
-        // 2. Historical abnormal Android OS / LMK / OEM process exit (within last 24h)
+        // 2. Historical abnormal Android OS / LMK / OEM process exit (within last 24h; skip if dismissed
+        //    so a previously acknowledged exit never shadows live Steps 3–9 anomalies)
         val exits = recentProcessExitsOverride ?: systemMeta?.recentProcessExits.orEmpty()
         val exitAnomaly = parseHistoricalExitAnomaly(exits, capturedAtMs)
-        if (exitAnomaly != null) {
+        if (exitAnomaly != null && exitAnomaly.id !in dismissedAnomalyIds) {
             return exitAnomaly
         }
 
@@ -753,29 +841,35 @@ object DebugLogManager {
         // 3. Explicit VPN engine runtime error event
         val vpnErrorEv = windowEvents.lastOrNull { it.category == "VPN_ERROR" }
         if (vpnErrorEv != null) {
-            val safeErr = NodeImportSupport.redactSecretsForUi(vpnErrorEv.detail).take(96)
-            return DebugAnomalyAlertUi(
-                id = "vpn_err:${vpnErrorEv.timestampMs}",
-                detectedAtMs = capturedAtMs,
-                severity = "critical",
-                code = "VPN_ENGINE_ERROR",
-                headlineZh = "检测到 VPN 引擎运行异常",
-                detailZh = "错误详情：$safeErr（点击一键导出诊断日志）",
-            )
+            val errId = "vpn_err:${vpnErrorEv.timestampMs}"
+            if (errId !in dismissedAnomalyIds) {
+                val safeErr = NodeImportSupport.redactSecretsForUi(vpnErrorEv.detail).take(96)
+                return DebugAnomalyAlertUi(
+                    id = errId,
+                    detectedAtMs = capturedAtMs,
+                    severity = "critical",
+                    code = "VPN_ENGINE_ERROR",
+                    headlineZh = "检测到 VPN 引擎运行异常",
+                    detailZh = "错误详情：$safeErr（点击一键导出诊断日志）",
+                )
+            }
         }
 
         // 4. Outbound socket protect failures (risk of routing loop / blackhole)
         if (nativeOk) {
             val protectFailures = nativeObj?.optJSONObject("tun")?.optLong("protectFailures", 0L) ?: 0L
             if (protectFailures > 0L) {
-                return DebugAnomalyAlertUi(
-                    id = "protect_fail:$sessionBucket",
-                    detectedAtMs = capturedAtMs,
-                    severity = "critical",
-                    code = "SOCKET_PROTECT_FAIL",
-                    headlineZh = "检测到 VPN 套接字保护失败",
-                    detailZh = "底层出站 Socket 保护失败 $protectFailures 次，可能导致断流回环，请导出日志排查。",
-                )
+                val protectId = "protect_fail:$sessionBucket"
+                if (protectId !in dismissedAnomalyIds) {
+                    return DebugAnomalyAlertUi(
+                        id = protectId,
+                        detectedAtMs = capturedAtMs,
+                        severity = "critical",
+                        code = "SOCKET_PROTECT_FAIL",
+                        headlineZh = "检测到 VPN 套接字保护失败",
+                        detailZh = "底层出站 Socket 保护失败 $protectFailures 次，可能导致断流回环，请导出日志排查。",
+                    )
+                }
             }
         }
 
@@ -783,14 +877,17 @@ object DebugLogManager {
         val revokeEv = windowEvents.lastOrNull { it.category == "VPN_REVOKE" }
         if (trigger == "revoked" || revokeEv != null) {
             val revKey = revokeEv?.timestampMs ?: (capturedAtMs / 60_000L)
-            return DebugAnomalyAlertUi(
-                id = "vpn_revoke:$revKey",
-                detectedAtMs = capturedAtMs,
-                severity = "warning",
-                code = "VPN_REVOKED",
-                headlineZh = "VPN 隧道被系统抢占或意外断开",
-                detailZh = "系统撤销了 VPN 授权或隧道（常见于其他 VPN 抢占或锁屏管控），已保存现场快照。",
-            )
+            val revokeId = "vpn_revoke:$revKey"
+            if (revokeId !in dismissedAnomalyIds) {
+                return DebugAnomalyAlertUi(
+                    id = revokeId,
+                    detectedAtMs = capturedAtMs,
+                    severity = "warning",
+                    code = "VPN_REVOKED",
+                    headlineZh = "VPN 隧道被系统抢占或意外断开",
+                    detailZh = "系统撤销了 VPN 授权或隧道（常见于其他 VPN 抢占或锁屏管控），已保存现场快照。",
+                )
+            }
         }
 
         if (!nativeOk) return null
@@ -798,14 +895,17 @@ object DebugLogManager {
         // 6. TUN write queue drops
         val txWriteDrops = nativeObj?.optJSONObject("tun")?.optLong("txWriteDrops", 0L) ?: 0L
         if (txWriteDrops >= 5L) {
-            return DebugAnomalyAlertUi(
-                id = "tun_tx_drop:$sessionBucket",
-                detectedAtMs = capturedAtMs,
-                severity = "warning",
-                code = "TUN_TX_DROP",
-                headlineZh = "检测到 TUN 隧道写回丢包",
-                detailZh = "TUN 网卡写队列累计丢弃 $txWriteDrops 个数据包，建议一键导出日志分析。",
-            )
+            val dropId = "tun_tx_drop:$sessionBucket"
+            if (dropId !in dismissedAnomalyIds) {
+                return DebugAnomalyAlertUi(
+                    id = dropId,
+                    detectedAtMs = capturedAtMs,
+                    severity = "warning",
+                    code = "TUN_TX_DROP",
+                    headlineZh = "检测到 TUN 隧道写回丢包",
+                    detailZh = "TUN 网卡写队列累计丢弃 $txWriteDrops 个数据包，建议一键导出日志分析。",
+                )
+            }
         }
 
         // 7 & 8. Proxy outbound high failure rate or severe handshake degradation (strictly excluding DIRECT/REJECT)
@@ -857,9 +957,13 @@ object DebugLogManager {
                     val allFailed = conns >= 3 && fails == conns
                     val highFailRatio = fails >= 4 && conns >= 4 && (fails * 100) >= (conns * 35)
                     if (allFailed || highFailRatio) {
+                        val proxyFailId = "proxy_fail:$sessionBucket:$safeNode:$timeWindowBucket"
+                        if (proxyFailId in dismissedAnomalyIds) {
+                            continue
+                        }
                         val pct = if (conns > 0) (fails * 100) / conns else 100
                         return DebugAnomalyAlertUi(
-                            id = "proxy_fail:$sessionBucket:$safeNode:$timeWindowBucket",
+                            id = proxyFailId,
                             detectedAtMs = capturedAtMs,
                             severity = "warning",
                             code = "PROXY_HIGH_FAIL_RATE",
@@ -892,8 +996,12 @@ object DebugLogManager {
                 val p95 = if (o.isNull("handshakeP95Ms")) -1L else o.optLong("handshakeP95Ms", -1L)
                 if (hsSamples >= 5 && p95 >= 4_000L && (p50 < 0L || p50 >= 800L || p95 >= 6_000L)) {
                     val safeNode = NodeImportSupport.redactSecretsForUi(rawName)
+                    val slowId = "proxy_slow:$sessionBucket:$safeNode:$timeWindowBucket"
+                    if (slowId in dismissedAnomalyIds) {
+                        continue
+                    }
                     return DebugAnomalyAlertUi(
-                        id = "proxy_slow:$sessionBucket:$safeNode:$timeWindowBucket",
+                        id = slowId,
                         detectedAtMs = capturedAtMs,
                         severity = "warning",
                         code = "PROXY_SLOW_HANDSHAKE",
@@ -908,14 +1016,17 @@ object DebugLogManager {
         // which includes ~130 MB of Android Zygote / Compose shared read-only framework mappings)
         val privateRssBytes = nativeObj?.optLong("rssBytes", 0L) ?: 0L
         if (privateRssBytes >= HIGH_PRIVATE_RSS_THRESHOLD_BYTES) {
-            return DebugAnomalyAlertUi(
-                id = "high_rss:$sessionBucket",
-                detectedAtMs = capturedAtMs,
-                severity = "warning",
-                code = "HIGH_MEMORY_RSS",
-                headlineZh = "引擎内存占用异常偏高",
-                detailZh = "当前进程私有内存占用达 ${formatBytesCompact(privateRssBytes)}（阈值 256 MB），点击一键导出日志检查连接与缓存状态。",
-            )
+            val rssId = "high_rss:$sessionBucket"
+            if (rssId !in dismissedAnomalyIds) {
+                return DebugAnomalyAlertUi(
+                    id = rssId,
+                    detectedAtMs = capturedAtMs,
+                    severity = "warning",
+                    code = "HIGH_MEMORY_RSS",
+                    headlineZh = "引擎内存占用异常偏高",
+                    detailZh = "当前进程私有内存占用达 ${formatBytesCompact(privateRssBytes)}（阈值 256 MB），点击一键导出日志检查连接与缓存状态。",
+                )
+            }
         }
 
         return null
@@ -1072,9 +1183,9 @@ object DebugLogManager {
         val battery = readBatterySnapshot(context)
         val systemMeta = collectSystemMetadata(context, battery)
         val dir = File(context.filesDir, DEBUG_DIR_NAME)
-        val crashBreadcrumb = File(dir, CRASH_BREADCRUMB_FILE)
-            .takeIf { it.isFile }
-            ?.let { runCatching { it.readText(Charsets.UTF_8) }.getOrNull() }
+        val crashBreadcrumb = readActiveCrashBreadcrumb(dir = dir, nowMs = now)
+        val crashModMs = File(dir, CRASH_BREADCRUMB_FILE).takeIf { it.isFile }?.lastModified()
+        val dismissedIds = getDismissedAnomalyIds(context)
 
         val candidate = evaluateSliceAnomalies(
             trigger = "anomaly",
@@ -1086,6 +1197,8 @@ object DebugLogManager {
             windowEvents = winEvents,
             screenOnMs = liveScreenOnMs,
             screenOffMs = liveScreenOffMs,
+            dismissedAnomalyIds = dismissedIds,
+            crashBreadcrumbModifiedAtMs = crashModMs,
         ) ?: return null
 
         if (isAnomalyDismissed(context, candidate.id) || getActiveAnomaly(context)?.id == candidate.id) {
@@ -1144,9 +1257,8 @@ object DebugLogManager {
         val latestTotalConns = extractCumulativeTotalConnections(nativeJsonStr)
 
         val dir = File(context.filesDir, DEBUG_DIR_NAME).apply { mkdirs() }
-        val crashBreadcrumb = File(dir, CRASH_BREADCRUMB_FILE)
-            .takeIf { it.isFile }
-            ?.let { runCatching { it.readText(Charsets.UTF_8) }.getOrNull() }
+        val crashBreadcrumb = readActiveCrashBreadcrumb(dir = dir, nowMs = windowSnap.capturedAtMs)
+        val crashModMs = File(dir, CRASH_BREADCRUMB_FILE).takeIf { it.isFile }?.lastModified()
 
         val debugEnabled = isEnabled(context)
         val evaluatedAnomaly = if (debugEnabled) {
@@ -1160,6 +1272,8 @@ object DebugLogManager {
                 windowEvents = windowSnap.events,
                 screenOnMs = windowSnap.screenOnMs,
                 screenOffMs = windowSnap.screenOffMs,
+                dismissedAnomalyIds = getDismissedAnomalyIds(context),
+                crashBreadcrumbModifiedAtMs = crashModMs,
             )
         } else {
             null
@@ -1619,7 +1733,12 @@ object DebugLogManager {
         val enableIpv6: Boolean,
         val demoMode: Boolean,
         val recentProcessExits: List<String>,
+        val openFdCount: Int? = null,
     )
+
+    internal fun readOpenFdCount(procFdDir: File = File("/proc/self/fd")): Int? = runCatching {
+        procFdDir.takeIf { it.isDirectory }?.list()?.size
+    }.getOrNull()
 
     @SuppressLint("UnspecifiedRegisterReceiverFlag")
     private fun readBatterySnapshot(context: Context): BatterySnapshot = runCatching {
@@ -1651,6 +1770,7 @@ object DebugLogManager {
         val jvmUsed = (rt.totalMemory() - rt.freeMemory()).coerceAtLeast(0L)
         val jvmMax = rt.maxMemory().coerceAtLeast(0L)
         val nativeHeap = runCatching { Debug.getNativeHeapAllocatedSize() }.getOrDefault(0L)
+        val openFdCount = readOpenFdCount()
 
         val prefs = context.getSharedPreferences(RustClashVpnService.PREFS_VPN_SETTINGS, Context.MODE_PRIVATE)
         val perAppMode = prefs.getString(RustClashVpnService.KEY_PER_APP_MODE, "ALL_APPS") ?: "ALL_APPS"
@@ -1685,6 +1805,7 @@ object DebugLogManager {
             enableIpv6 = enableIpv6,
             demoMode = demoMode,
             recentProcessExits = exitReasons,
+            openFdCount = openFdCount,
         )
     }
 
@@ -1774,10 +1895,11 @@ object DebugLogManager {
         )
         val vmRssBytes = nativeObj?.optLong("vmRssBytes", 0L) ?: 0L
         val vmRssNote = if (vmRssBytes > 0L) " vmRss=`${formatBytesCompact(vmRssBytes)}`" else ""
+        val openFdNote = systemMeta.openFdCount?.takeIf { it >= 0 }?.let { " openFds=`$it`" } ?: ""
         sb.appendLine(
             "- Memory & Policy: rss=`${formatBytesCompact(nativeObj?.optLong("rssBytes", 0L) ?: 0L)}`$vmRssNote " +
                 "nativeHeap=`${formatBytesCompact(systemMeta.nativeHeapBytes)}` " +
-                "jvmHeap=`${formatBytesCompact(systemMeta.jvmUsedBytes)} / ${formatBytesCompact(systemMeta.jvmMaxBytes)}` " +
+                "jvmHeap=`${formatBytesCompact(systemMeta.jvmUsedBytes)} / ${formatBytesCompact(systemMeta.jvmMaxBytes)}`$openFdNote " +
                 "perApp=`${systemMeta.perAppMode}(${systemMeta.selectedPackagesCount})` ipv6=`${systemMeta.enableIpv6}` demo=`${systemMeta.demoMode}`",
         )
 
@@ -1912,7 +2034,12 @@ object DebugLogManager {
             appendTopRulesSection(sb, nativeObj.optJSONArray("topRules"), previousRuleHits)
             appendTopDomainsSection(sb, nativeObj.optJSONArray("topDomains"))
             appendCarryOverConnectionsSection(sb, nativeObj.optJSONArray("carryOverConnections"))
-            appendFailedConnectionsSection(sb, nativeObj.optJSONArray("failedConnections"))
+            appendFailedConnectionsSection(
+                sb = sb,
+                arr = nativeObj.optJSONArray("failedConnections"),
+                windowSummary = nativeObj.optJSONObject("windowSummary"),
+                outboundStats = nativeObj.optJSONArray("outboundStats"),
+            )
             appendSlowConnectionsSection(sb, nativeObj.optJSONArray("slowConnections"))
             appendRecentConnectionsSection(sb, nativeObj.optJSONArray("recentConnections"))
             appendEngineLogsSection(sb, nativeObj.optJSONArray("engineLogs"))
@@ -2097,33 +2224,60 @@ object DebugLogManager {
         return raw.coerceAtLeast(1L)
     }
 
-    private fun appendFailedConnectionsSection(sb: StringBuilder, arr: JSONArray?) {
+    private fun appendFailedConnectionsSection(
+        sb: StringBuilder,
+        arr: JSONArray?,
+        windowSummary: JSONObject? = null,
+        outboundStats: JSONArray? = null,
+    ) {
         if (arr == null || arr.length() == 0) return
-        var totalFailedCount = 0L
-        val regularEntries = ArrayList<JSONObject>(arr.length())
+        val rawEntryCount = arr.length()
+        val displayLimit = minOf(rawEntryCount, MAX_FAILED_CONNECTIONS_DISPLAY)
+        var shownFailedTotal = 0L
+        var allArrFailedTotal = 0L
+        val regularEntries = ArrayList<JSONObject>(displayLimit)
         val port7ProbeEntries = ArrayList<JSONObject>()
-        for (i in 0 until arr.length()) {
+        for (i in 0 until rawEntryCount) {
             val c = arr.optJSONObject(i) ?: continue
-            totalFailedCount += readCoalescedCount(c)
-            val isTcpPort7 = c.optString("network").equals("tcp", ignoreCase = true) &&
-                c.optInt("destinationPort", 0) == 7
-            if (isTcpPort7) {
-                port7ProbeEntries.add(c)
-            } else {
-                regularEntries.add(c)
+            val cnt = readCoalescedCount(c)
+            allArrFailedTotal += cnt
+            if (i < displayLimit) {
+                shownFailedTotal += cnt
+                val isTcpPort7 = c.optString("network").equals("tcp", ignoreCase = true) &&
+                    c.optInt("destinationPort", 0) == 7
+                if (isTcpPort7) {
+                    port7ProbeEntries.add(c)
+                } else {
+                    regularEntries.add(c)
+                }
             }
         }
+        val windowFailedTotal = windowSummary?.optLong("failedConnections", 0L)?.coerceAtLeast(0L) ?: 0L
+        var outboundFailedTotal = 0L
+        if (rawEntryCount >= MAX_FAILED_CONNECTIONS_DISPLAY && outboundStats != null) {
+            for (i in 0 until outboundStats.length()) {
+                outboundFailedTotal += outboundStats.optJSONObject(i)?.optLong("failures", 0L)?.coerceAtLeast(0L) ?: 0L
+            }
+        }
+        val totalFailedCount = maxOf(
+            allArrFailedTotal,
+            if (rawEntryCount >= MAX_FAILED_CONNECTIONS_DISPLAY) windowFailedTotal else 0L,
+            outboundFailedTotal,
+        )
+        val isTruncated = rawEntryCount > MAX_FAILED_CONNECTIONS_DISPLAY ||
+            (rawEntryCount >= MAX_FAILED_CONNECTIONS_DISPLAY && totalFailedCount > shownFailedTotal)
+
         sb.appendLine()
-        if (totalFailedCount > arr.length().toLong()) {
-            sb.appendLine("#### Failed Connections (${arr.length()} entries, $totalFailedCount total)")
+        if (totalFailedCount > displayLimit.toLong()) {
+            sb.appendLine("#### Failed Connections ($displayLimit entries, $totalFailedCount total)")
         } else {
-            sb.appendLine("#### Failed Connections (${arr.length()})")
+            sb.appendLine("#### Failed Connections ($displayLimit)")
         }
         val verbatimEntries = if (port7ProbeEntries.size >= 3) {
             regularEntries
         } else {
-            val all = ArrayList<JSONObject>(arr.length())
-            for (i in 0 until arr.length()) {
+            val all = ArrayList<JSONObject>(displayLimit)
+            for (i in 0 until displayLimit) {
                 arr.optJSONObject(i)?.let { all.add(it) }
             }
             all
@@ -2168,6 +2322,14 @@ object DebugLogManager {
                 "- `TCP *:7` reachability probes (`InetAddress.isReachable`, folded): " +
                     "total=`$probeTotal` hosts=`${distinctHosts.size}` · outbounds=`$outboundDesc` · errors=$errorDesc",
             )
+        }
+        if (isTruncated) {
+            val shownLabel = if (shownFailedTotal > displayLimit.toLong()) {
+                "$displayLimit entries ($shownFailedTotal coalesced)"
+            } else {
+                "$displayLimit"
+            }
+            sb.appendLine("- ... (truncated: showing $shownLabel of $totalFailedCount failed connections)")
         }
     }
 

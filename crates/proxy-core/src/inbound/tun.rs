@@ -1822,6 +1822,21 @@ fn register_syn_flow(
             sniffed_real_ip.as_ref(),
         );
 
+        // Fast-reject TCP :7 (echo / Android `InetAddress.isReachable()` reachability probes)
+        // when routed to a remote `PROXY` outbound so we never waste VPS proxy dials or pollute
+        // proxy failure diagnostics with synthetic probe traffic.
+        if tuple.dst.port() == 7 && decision.outbound.exit_category() == "PROXY" {
+            tracing::debug!(
+                src = %tuple.src,
+                dst = %decision.target,
+                outbound = %decision.outbound.name(),
+                "[TUN] Fast-rejecting TCP :7 reachability probe before PROXY outbound dial"
+            );
+            remote_failed_task.store(true, Ordering::Release);
+            wake_task.notify_one();
+            return;
+        }
+
         let conn_guard = hub_clone.register_connection_with_outbound_guard_sniffed(
             "TUN(smoltcp)",
             "tcp",
@@ -2024,8 +2039,8 @@ fn register_syn_flow(
                         Ok(n) => n,
                     },
                 };
-                if let Some(handle) = raw_ip_progress.take() {
-                    handle.confirm_download_received();
+                if let Some(handle) = raw_ip_progress.as_mut() {
+                    handle.note_download_received();
                 }
                 if from_remote_tx.send(buf[..n].to_vec()).await.is_err() {
                     break;
@@ -6968,6 +6983,101 @@ mod tests {
         );
 
         let _ = release_tx.send(());
+        let _ = sd_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    #[tokio::test]
+    async fn tun_fast_rejects_tcp_port7_probe_before_proxy_outbound_dial() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingProxyOutbound {
+            dials: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::outbound::OutboundHandler for CountingProxyOutbound {
+            fn name(&self) -> &str {
+                "MOCK-PROXY"
+            }
+            fn protocol(&self) -> &'static str {
+                "MockProxy"
+            }
+            async fn connect_tcp(
+                &self,
+                _target: &TargetAddr,
+            ) -> io::Result<crate::outbound::BoxedStream> {
+                self.dials.fetch_add(1, Ordering::SeqCst);
+                Err(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "should not be dialed for TCP :7",
+                ))
+            }
+        }
+
+        let dials = Arc::new(AtomicUsize::new(0));
+        let mut outbounds: HashMap<String, crate::outbound::DynOutbound> = HashMap::new();
+        outbounds.insert(
+            "MOCK-PROXY".to_string(),
+            Arc::new(CountingProxyOutbound {
+                dials: Arc::clone(&dials),
+            }),
+        );
+        let dns = Arc::new(
+            crate::dns::FakeIpDnsEngine::new(&crate::config::DnsConfig::default()).unwrap(),
+        );
+        let rules = vec!["MATCH,MOCK-PROXY".to_string()];
+        let router = Arc::new(
+            Router::new(crate::config::RunMode::Rule, outbounds, &[], &rules, dns).unwrap(),
+        );
+        let router_slot = Arc::new(RwLock::new(router));
+        let hub = Arc::new(TelemetryHub::new());
+        let (sd_tx, sd_rx) = watch::channel(false);
+        let (mut vtun, task) = spawn_userspace_tun(1500, router_slot, Arc::clone(&hub), sd_rx);
+
+        let client = (Ipv4Addr::new(198, 18, 0, 1), 54321);
+        let dst = (Ipv4Addr::new(8, 8, 8, 8), 7);
+        vtun.ingress_tx
+            .send(build_ipv4_tcp_packet(
+                client,
+                dst,
+                smoltcp::wire::TcpControl::Syn,
+                1000,
+                None,
+                &[],
+            ))
+            .await
+            .unwrap();
+
+        let got_rst = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let pkt = vtun.egress_rx.recv().await.unwrap();
+                if let Ok(ip4) = Ipv4Packet::new_checked(&pkt)
+                    && let Ok(tcp) = TcpPacket::new_checked(ip4.payload())
+                    && tcp.dst_port() == client.1
+                    && tcp.rst()
+                {
+                    return true;
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+
+        assert!(
+            got_rst,
+            "TCP :7 probe routed to PROXY must be fast-rejected with TCP RST"
+        );
+        assert_eq!(
+            dials.load(Ordering::SeqCst),
+            0,
+            "TCP :7 probe must never dial remote PROXY outbound"
+        );
+        assert!(hub.important_logs().is_empty());
+        let ph = hub.passive_health_snapshot();
+        assert_eq!(ph.proxy_attempts, 0);
+        assert_eq!(ph.proxy_failures, 0);
+
         let _ = sd_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
     }
