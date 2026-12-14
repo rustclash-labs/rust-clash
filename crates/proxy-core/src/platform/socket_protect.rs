@@ -783,6 +783,38 @@ pub(crate) fn note_addr_connect_outcome(addr: SocketAddr, res: Result<(), &io::E
     note_tcp_connect_outcome_at(addr, res, Instant::now());
 }
 
+/// Desktop outbound TCP keepalive idle threshold (`TCP_KEEPIDLE` / `TCP_KEEPALIVE`, seconds).
+pub const DESKTOP_OUTBOUND_TCP_KEEPIDLE_SECS: u64 = 45;
+/// Desktop outbound TCP keepalive probe interval (`TCP_KEEPINTVL`, seconds).
+pub const DESKTOP_OUTBOUND_TCP_KEEPINTVL_SECS: u64 = 15;
+
+/// Mobile (Android/iOS) outbound TCP keepalive idle threshold (`TCP_KEEPIDLE`, seconds).
+/// Relaxed 4x vs desktop (180s vs 45s) to cut physical cellular RRC and Wi-Fi radio wakeups
+/// on idle long-lived push/IM sockets while still detecting dead peers within ~4 minutes.
+pub const MOBILE_OUTBOUND_TCP_KEEPIDLE_SECS: u64 = 180;
+/// Mobile (Android/iOS) outbound TCP keepalive probe interval (`TCP_KEEPINTVL`, seconds).
+pub const MOBILE_OUTBOUND_TCP_KEEPINTVL_SECS: u64 = 30;
+
+/// Active outbound TCP keepalive idle threshold (`TCP_KEEPIDLE`) for the target platform.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub const OUTBOUND_TCP_KEEPIDLE_SECS: u64 = MOBILE_OUTBOUND_TCP_KEEPIDLE_SECS;
+/// Active outbound TCP keepalive idle threshold (`TCP_KEEPIDLE`) for the target platform.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub const OUTBOUND_TCP_KEEPIDLE_SECS: u64 = DESKTOP_OUTBOUND_TCP_KEEPIDLE_SECS;
+
+/// Active outbound TCP keepalive probe interval (`TCP_KEEPINTVL`) for the target platform.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub const OUTBOUND_TCP_KEEPINTVL_SECS: u64 = MOBILE_OUTBOUND_TCP_KEEPINTVL_SECS;
+/// Active outbound TCP keepalive probe interval (`TCP_KEEPINTVL`) for the target platform.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub const OUTBOUND_TCP_KEEPINTVL_SECS: u64 = DESKTOP_OUTBOUND_TCP_KEEPINTVL_SECS;
+
+fn build_outbound_tcp_keepalive(idle_secs: u64, interval_secs: u64) -> socket2::TcpKeepalive {
+    socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(idle_secs))
+        .with_interval(Duration::from_secs(interval_secs))
+}
+
 /// Open a protected non-blocking TCP connection to a resolved `SocketAddr` with connect timeout and TCP keepalive.
 pub async fn protected_tcp_connect_addr(remote: SocketAddr) -> io::Result<TcpStream> {
     let sock = Socket::new(
@@ -796,9 +828,8 @@ pub async fn protected_tcp_connect_addr(remote: SocketAddr) -> io::Result<TcpStr
     }
     sock.set_nonblocking(true)?;
     let _ = sock.set_nodelay(true);
-    let keepalive = socket2::TcpKeepalive::new()
-        .with_time(Duration::from_secs(45))
-        .with_interval(Duration::from_secs(15));
+    let keepalive =
+        build_outbound_tcp_keepalive(OUTBOUND_TCP_KEEPIDLE_SECS, OUTBOUND_TCP_KEEPINTVL_SECS);
     let _ = sock.set_tcp_keepalive(&keepalive);
     let std_stream: std::net::TcpStream = sock.into();
     let tcp_sock = TcpSocket::from_std_stream(std_stream);
@@ -1903,5 +1934,97 @@ mod tests {
                     .expect("WindowsUnicastIfProtector(5, 0) must fall back to IPv4");
             assert_eq!(chosen2, v4_addr);
         }
+    }
+
+    #[test]
+    fn outbound_tcp_keepalive_mobile_vs_desktop_constants_and_socket_config() {
+        assert_eq!(DESKTOP_OUTBOUND_TCP_KEEPIDLE_SECS, 45);
+        assert_eq!(DESKTOP_OUTBOUND_TCP_KEEPINTVL_SECS, 15);
+        assert_eq!(MOBILE_OUTBOUND_TCP_KEEPIDLE_SECS, 180);
+        assert_eq!(MOBILE_OUTBOUND_TCP_KEEPINTVL_SECS, 30);
+        assert_eq!(
+            MOBILE_OUTBOUND_TCP_KEEPIDLE_SECS,
+            DESKTOP_OUTBOUND_TCP_KEEPIDLE_SECS * 4,
+            "mobile TCP_KEEPIDLE must relax radio wakeups 4x vs desktop"
+        );
+
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            assert_eq!(OUTBOUND_TCP_KEEPIDLE_SECS, 180);
+            assert_eq!(OUTBOUND_TCP_KEEPINTVL_SECS, 30);
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            assert_eq!(OUTBOUND_TCP_KEEPIDLE_SECS, 45);
+            assert_eq!(OUTBOUND_TCP_KEEPINTVL_SECS, 15);
+        }
+
+        // Verify both desktop and mobile profiles apply cleanly to real TCP sockets.
+        for (idle_secs, interval_secs) in [
+            (
+                DESKTOP_OUTBOUND_TCP_KEEPIDLE_SECS,
+                DESKTOP_OUTBOUND_TCP_KEEPINTVL_SECS,
+            ),
+            (
+                MOBILE_OUTBOUND_TCP_KEEPIDLE_SECS,
+                MOBILE_OUTBOUND_TCP_KEEPINTVL_SECS,
+            ),
+        ] {
+            let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+            let ka = build_outbound_tcp_keepalive(idle_secs, interval_secs);
+            sock.set_tcp_keepalive(&ka)
+                .expect("set_tcp_keepalive must succeed");
+            assert!(sock.keepalive().unwrap(), "SO_KEEPALIVE must be enabled");
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos",
+                target_os = "ios"
+            ))]
+            {
+                assert_eq!(
+                    sock.keepalive_time().unwrap(),
+                    Duration::from_secs(idle_secs)
+                );
+                assert_eq!(
+                    sock.keepalive_interval().unwrap(),
+                    Duration::from_secs(interval_secs)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn protected_tcp_connect_addr_applies_platform_tcp_keepalive() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move { listener.accept().await });
+
+        let stream = protected_tcp_connect_addr(addr)
+            .await
+            .expect("loopback protected_tcp_connect_addr must succeed");
+        let sock_ref = socket2::SockRef::from(&stream);
+        assert!(
+            sock_ref.keepalive().unwrap(),
+            "connected outbound socket must have SO_KEEPALIVE enabled"
+        );
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        ))]
+        {
+            assert_eq!(
+                sock_ref.keepalive_time().unwrap(),
+                Duration::from_secs(OUTBOUND_TCP_KEEPIDLE_SECS)
+            );
+            assert_eq!(
+                sock_ref.keepalive_interval().unwrap(),
+                Duration::from_secs(OUTBOUND_TCP_KEEPINTVL_SECS)
+            );
+        }
+        drop(stream);
+        let _ = accept_task.await;
     }
 }

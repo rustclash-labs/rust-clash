@@ -5,7 +5,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU16, Ordering},
+        atomic::{AtomicU16, Ordering},
     },
     task::{Context, Poll, Wake, Waker, ready},
     time::{Duration, Instant},
@@ -1009,6 +1009,30 @@ pub struct TuicOutbound {
     inner: Arc<TuicInner>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CheckoutRejectReason {
+    SlotGenerationSwitched,
+    GlobalEpochChanged,
+    ConnectionClosed(String),
+    SessionUnusable,
+}
+
+fn classify_checkout_rejection(
+    slot_gen_changed: bool,
+    pre_epoch_current: bool,
+    close_reason: Option<String>,
+) -> CheckoutRejectReason {
+    if slot_gen_changed {
+        CheckoutRejectReason::SlotGenerationSwitched
+    } else if !pre_epoch_current {
+        CheckoutRejectReason::GlobalEpochChanged
+    } else if let Some(reason) = close_reason {
+        CheckoutRejectReason::ConnectionClosed(reason)
+    } else {
+        CheckoutRejectReason::SessionUnusable
+    }
+}
+
 impl TuicInner {
     fn sni_host(&self) -> &str {
         // Keep returning the real servername/server even when `disable_sni` is true:
@@ -1047,7 +1071,14 @@ impl TuicInner {
             return Ok(pair);
         }
 
-        for attempt in 0..2 {
+        // Allow bounded retries for rapid network/socket-protector handoff bursts (and concurrent
+        // global-epoch bumps in parallel CI) while keeping pre-checkout peer closes fail-fast.
+        const MAX_NETWORK_SWITCH_RETRIES: usize = 4;
+        const MAX_CLOSED_BEFORE_CHECKOUT_RETRIES: usize = 1;
+        let mut network_switch_retries = 0usize;
+        let mut closed_retries = 0usize;
+
+        loop {
             let dial_gen = self.cached_conn.current_generation();
             let session = self.dial_fresh_session().await?;
             match self.cached_conn.store_if_generation_and_checkout(
@@ -1062,18 +1093,73 @@ impl TuicInner {
                     }
                     return Ok((session, work));
                 }
-                Err(stale) => {
-                    stale.lease.close_immediately(b"stale network generation");
-                    if attempt == 1 {
-                        return Err(io::Error::new(
-                            io::ErrorKind::ConnectionReset,
-                            "network switched during TUIC QUIC handshake",
-                        ));
+                Err(rejected) => {
+                    let reason = classify_checkout_rejection(
+                        self.cached_conn.current_generation() != dial_gen,
+                        rejected.lease.pre_epoch.is_current(),
+                        rejected.lease.conn.close_reason().map(|r| r.to_string()),
+                    );
+                    match reason {
+                        CheckoutRejectReason::SlotGenerationSwitched => {
+                            rejected
+                                .lease
+                                .close_immediately(b"stale network generation");
+                            if network_switch_retries >= MAX_NETWORK_SWITCH_RETRIES {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::ConnectionReset,
+                                    "network switched during TUIC QUIC handshake",
+                                ));
+                            }
+                            if network_switch_retries > 0 {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            } else {
+                                tokio::task::yield_now().await;
+                            }
+                            network_switch_retries += 1;
+                        }
+                        CheckoutRejectReason::GlobalEpochChanged => {
+                            rejected.lease.close_immediately(b"stale pre-dial epoch");
+                            if network_switch_retries >= MAX_NETWORK_SWITCH_RETRIES {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::ConnectionReset,
+                                    "network or socket protector epoch changed during TUIC QUIC handshake",
+                                ));
+                            }
+                            if network_switch_retries > 0 {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            } else {
+                                tokio::task::yield_now().await;
+                            }
+                            network_switch_retries += 1;
+                        }
+                        CheckoutRejectReason::ConnectionClosed(close_reason) => {
+                            rejected.lease.close_immediately(b"closed before checkout");
+                            if closed_retries >= MAX_CLOSED_BEFORE_CHECKOUT_RETRIES {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::ConnectionReset,
+                                    format!(
+                                        "TUIC QUIC connection closed before checkout: {close_reason}"
+                                    ),
+                                ));
+                            }
+                            closed_retries += 1;
+                        }
+                        CheckoutRejectReason::SessionUnusable => {
+                            rejected
+                                .lease
+                                .close_immediately(b"unusable before checkout");
+                            if closed_retries >= MAX_CLOSED_BEFORE_CHECKOUT_RETRIES {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::ConnectionReset,
+                                    "TUIC QUIC session became unusable before checkout",
+                                ));
+                            }
+                            closed_retries += 1;
+                        }
                     }
                 }
             }
         }
-        unreachable!()
     }
 
     async fn preconnect_session(self: &Arc<Self>) -> io::Result<()> {
@@ -1708,26 +1794,35 @@ async fn dispatch_server_tuic_udp(
     }
 }
 
+async fn wait_for_tuic_auth(auth_rx: &mut watch::Receiver<bool>) -> bool {
+    if *auth_rx.borrow() {
+        return true;
+    }
+    matches!(
+        tokio::time::timeout(Duration::from_secs(5), auth_rx.wait_for(|&ok| ok)).await,
+        Ok(Ok(_))
+    )
+}
+
 async fn handle_tuic_server_conn(
     conn: quinn::Connection,
     expected_uuid: Uuid,
     expected_pw: String,
 ) -> io::Result<()> {
-    let authenticated = Arc::new(AtomicBool::new(false));
-    let auth_notify = Arc::new(tokio::sync::Notify::new());
+    let (auth_tx, auth_rx) = watch::channel(false);
     let udp_sessions: Arc<AsyncMutex<HashMap<u16, ServerUdpEntry>>> =
         Arc::new(AsyncMutex::new(HashMap::new()));
 
     // Unidirectional stream handler (`Authenticate`, `Packet` in `quic` mode, `Dissociate`)
     let conn_uni = conn.clone();
-    let auth_uni = Arc::clone(&authenticated);
-    let notify_uni = Arc::clone(&auth_notify);
+    let auth_tx_uni = auth_tx;
+    let auth_rx_uni = auth_rx.clone();
     let sessions_uni = Arc::clone(&udp_sessions);
     let uni_task = tokio::spawn(async move {
         while let Ok(mut recv) = conn_uni.accept_uni().await {
             let conn_c = conn_uni.clone();
-            let auth_c = Arc::clone(&auth_uni);
-            let notify_c = Arc::clone(&notify_uni);
+            let auth_tx_c = auth_tx_uni.clone();
+            let mut auth_rx_c = auth_rx_uni.clone();
             let sessions_c = Arc::clone(&sessions_uni);
             let pw_c = expected_pw.clone();
             tokio::spawn(async move {
@@ -1760,22 +1855,14 @@ async fn handle_tuic_server_conn(
                                 .is_ok()
                             && got_token == expected_token
                         {
-                            auth_c.store(true, Ordering::Release);
-                            notify_c.notify_waiters();
+                            let _ = auth_tx_c.send(true);
                         } else {
                             conn_c.close(quinn::VarInt::from_u32(1), b"tuic auth failed");
                         }
                     }
                     TUIC_CMD_PACKET => {
-                        if !auth_c.load(Ordering::Acquire) {
-                            let notified = notify_c.notified();
-                            if tokio::time::timeout(Duration::from_secs(5), notified)
-                                .await
-                                .is_err()
-                                || !auth_c.load(Ordering::Acquire)
-                            {
-                                return;
-                            }
+                        if !wait_for_tuic_auth(&mut auth_rx_c).await {
+                            return;
                         }
                         let Ok(assoc_id) = recv.read_u16().await else {
                             return;
@@ -1824,23 +1911,15 @@ async fn handle_tuic_server_conn(
 
     // Datagram handler (`Packet` in `native` mode + `Heartbeat`)
     let conn_dgram = conn.clone();
-    let auth_dgram = Arc::clone(&authenticated);
-    let notify_dgram = Arc::clone(&auth_notify);
+    let mut auth_rx_dgram = auth_rx.clone();
     let sessions_dgram = Arc::clone(&udp_sessions);
     let dgram_task = tokio::spawn(async move {
         while let Ok(raw) = conn_dgram.read_datagram().await {
             let Ok(Some(pkt)) = TuicUdpPacket::decode_slice(&raw) else {
                 continue;
             };
-            if !auth_dgram.load(Ordering::Acquire) {
-                let notified = notify_dgram.notified();
-                if tokio::time::timeout(Duration::from_secs(5), notified)
-                    .await
-                    .is_err()
-                    || !auth_dgram.load(Ordering::Acquire)
-                {
-                    continue;
-                }
+            if !wait_for_tuic_auth(&mut auth_rx_dgram).await {
+                continue;
             }
             dispatch_server_tuic_udp(&conn_dgram, &sessions_dgram, pkt, false).await;
         }
@@ -1848,8 +1927,7 @@ async fn handle_tuic_server_conn(
 
     // Bidirectional stream handler (`Connect`)
     while let Ok((send, mut recv)) = conn.accept_bi().await {
-        let auth_bi = Arc::clone(&authenticated);
-        let notify_bi = Arc::clone(&auth_notify);
+        let mut auth_rx_bi = auth_rx.clone();
         tokio::spawn(async move {
             let Ok(ver) = recv.read_u8().await else {
                 return;
@@ -1863,15 +1941,8 @@ async fn handle_tuic_server_conn(
             let Ok(Some(target)) = read_tuic_addr(&mut recv).await else {
                 return;
             };
-            if !auth_bi.load(Ordering::Acquire) {
-                let notified = notify_bi.notified();
-                if tokio::time::timeout(Duration::from_secs(5), notified)
-                    .await
-                    .is_err()
-                    || !auth_bi.load(Ordering::Acquire)
-                {
-                    return;
-                }
+            if !wait_for_tuic_auth(&mut auth_rx_bi).await {
+                return;
             }
             let direct = DirectOutbound::default();
             if let Ok(mut upstream) = direct.connect_tcp(&target).await {
@@ -2322,13 +2393,15 @@ mod tests {
         let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let echo_addr = echo_listener.local_addr().unwrap();
         let echo_task = tokio::spawn(async move {
-            if let Ok((mut s, _)) = echo_listener.accept().await {
-                let mut buf = [0u8; 128];
-                if let Ok(n) = s.read(&mut buf).await
-                    && n > 0
-                {
-                    let _ = s.write_all(&buf[..n]).await;
-                }
+            while let Ok((mut s, _)) = echo_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 128];
+                    if let Ok(n) = s.read(&mut buf).await
+                        && n > 0
+                    {
+                        let _ = s.write_all(&buf[..n]).await;
+                    }
+                });
             }
         });
 
@@ -3262,5 +3335,60 @@ mod tests {
             allocate_tuic_assoc_id(&next_id, &map, tx_reclaim).unwrap(),
             42_424
         );
+    }
+
+    #[test]
+    fn tuic_checkout_rejection_classification_distinguishes_slot_epoch_and_close() {
+        assert_eq!(
+            classify_checkout_rejection(true, true, None),
+            CheckoutRejectReason::SlotGenerationSwitched
+        );
+        assert_eq!(
+            classify_checkout_rejection(true, false, Some("peer reset".into())),
+            CheckoutRejectReason::SlotGenerationSwitched
+        );
+        assert_eq!(
+            classify_checkout_rejection(false, false, None),
+            CheckoutRejectReason::GlobalEpochChanged
+        );
+        assert_eq!(
+            classify_checkout_rejection(
+                false,
+                true,
+                Some("application closed: auth failed".into())
+            ),
+            CheckoutRejectReason::ConnectionClosed("application closed: auth failed".into())
+        );
+        assert_eq!(
+            classify_checkout_rejection(false, true, None),
+            CheckoutRejectReason::SessionUnusable
+        );
+    }
+
+    #[tokio::test]
+    async fn tuic_wait_for_auth_watch_handles_immediate_delayed_and_dropped_sender() {
+        // 1. Already authenticated before wait begins.
+        let (tx1, mut rx1) = watch::channel(false);
+        tx1.send(true).unwrap();
+        assert!(wait_for_tuic_auth(&mut rx1).await);
+
+        // 2. Authenticated concurrently after wait starts (no lost wakeup).
+        let (tx2, mut rx2) = watch::channel(false);
+        let waiter = tokio::spawn(async move { wait_for_tuic_auth(&mut rx2).await });
+        tokio::task::yield_now().await;
+        tx2.send(true).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), waiter)
+                .await
+                .expect("wait_for_tuic_auth must wake promptly")
+                .unwrap()
+        );
+
+        // 3. Sender dropped before auth completes returns false immediately without waiting 5s.
+        let (tx3, mut rx3) = watch::channel(false);
+        drop(tx3);
+        let start = Instant::now();
+        assert!(!wait_for_tuic_auth(&mut rx3).await);
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 }

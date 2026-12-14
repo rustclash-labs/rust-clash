@@ -4521,6 +4521,101 @@ class VpnConfigAndLifecycleTest {
     }
 
     @Test
+    fun computeEffectiveLowPowerModeCoversAllInteractiveAndPowerSaveCombinations() {
+        assertFalse(
+            RustClashVpnService.computeEffectiveLowPowerMode(
+                isScreenInteractive = true,
+                isPowerSaveMode = false,
+            ),
+        )
+        assertTrue(
+            RustClashVpnService.computeEffectiveLowPowerMode(
+                isScreenInteractive = true,
+                isPowerSaveMode = true,
+            ),
+        )
+        assertTrue(
+            RustClashVpnService.computeEffectiveLowPowerMode(
+                isScreenInteractive = false,
+                isPowerSaveMode = false,
+            ),
+        )
+        assertTrue(
+            RustClashVpnService.computeEffectiveLowPowerMode(
+                isScreenInteractive = false,
+                isPowerSaveMode = true,
+            ),
+        )
+    }
+
+    @Test
+    fun actionScreenOnWakeActionsPreservesResyncFirstOrderWithPowerSaveMode() {
+        runBlocking {
+            // 1. Power Save OFF + screen ON: resync runs first, then low-power mode exits.
+            val normalEvents = mutableListOf<String>()
+            RustClashVpnService.executeScreenOnWakeActions(
+                shouldResyncUnderlying = true,
+                hasActiveSession = true,
+                isNativeLoaded = true,
+                isScreenStillInteractive = { true },
+                isPowerSaveModeActive = { false },
+                resyncUnderlying = { normalEvents.add("resync") },
+                setNativeLowPowerMode = { lowPower -> normalEvents.add("lowPower($lowPower)") },
+                captureOverdueSliceIfNeeded = { normalEvents.add("slice") },
+            )
+            assertEquals(listOf("resync", "lowPower(false)", "slice"), normalEvents)
+
+            // 2. Power Save ON + screen ON: resync still runs strictly first, and low-power stays engaged.
+            val powerSaveEvents = mutableListOf<String>()
+            RustClashVpnService.executeScreenOnWakeActions(
+                shouldResyncUnderlying = true,
+                hasActiveSession = true,
+                isNativeLoaded = true,
+                isScreenStillInteractive = { true },
+                isPowerSaveModeActive = { true },
+                resyncUnderlying = { powerSaveEvents.add("resync") },
+                setNativeLowPowerMode = { lowPower -> powerSaveEvents.add("lowPower($lowPower)") },
+                captureOverdueSliceIfNeeded = { powerSaveEvents.add("slice") },
+            )
+            assertEquals(listOf("resync", "lowPower(true)", "slice"), powerSaveEvents)
+
+            // 3. Battery Saver toggled ON mid-resync is picked up after resync completes.
+            val toggledOnEvents = mutableListOf<String>()
+            var powerSave = false
+            RustClashVpnService.executeScreenOnWakeActions(
+                shouldResyncUnderlying = true,
+                hasActiveSession = true,
+                isNativeLoaded = true,
+                isScreenStillInteractive = { true },
+                isPowerSaveModeActive = { powerSave },
+                resyncUnderlying = {
+                    toggledOnEvents.add("resync")
+                    powerSave = true
+                },
+                setNativeLowPowerMode = { lowPower -> toggledOnEvents.add("lowPower($lowPower)") },
+            )
+            assertEquals(listOf("resync", "lowPower(true)"), toggledOnEvents)
+
+            // 4. Battery Saver toggled OFF mid-resync (e.g. charger plugged in) exits low-power AFTER resync.
+            val toggledOffEvents = mutableListOf<String>()
+            var powerSaveClearing = true
+            RustClashVpnService.executeScreenOnWakeActions(
+                shouldResyncUnderlying = true,
+                hasActiveSession = true,
+                isNativeLoaded = true,
+                isScreenStillInteractive = { true },
+                isPowerSaveModeActive = { powerSaveClearing },
+                resyncUnderlying = {
+                    toggledOffEvents.add("resync")
+                    powerSaveClearing = false
+                },
+                setNativeLowPowerMode = { lowPower -> toggledOffEvents.add("lowPower($lowPower)") },
+            )
+            assertEquals(listOf("resync", "lowPower(false)"), toggledOffEvents)
+        }
+    }
+
+    @Test
     fun underlyingNetworkTrackerAndVpnStateTrackerExposeValidationAndApplyStatusFaithfully() {
         val netTracker = UnderlyingNetworkTracker(singleBestMatchingMode = false)
         assertFalse(netTracker.currentIsValidated())
