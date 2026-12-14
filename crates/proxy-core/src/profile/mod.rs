@@ -1,3 +1,13 @@
+pub mod transaction;
+
+pub use transaction::{
+    CreateTransactionResult, PreparedActivation, PreparedCreate, PreparedRefresh,
+    PreparedYamlUpdate, RefreshTransactionResult, activate_profile_transactional,
+    create_profile_transactional, import_unified_transactional, refresh_profile_transactional,
+    save_active_yaml_transactional, save_profile_yaml_transactional,
+    validate_profile_config_with_context,
+};
+
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, OpenOptions},
@@ -14,26 +24,27 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio_rustls::TlsConnector;
 use url::Url;
-use uuid::Uuid;
 
 use crate::{
     addr::TargetAddr,
     config::{
-        ClashConfig, ProxyGroupConfig, ProxyGroupType, ProxyNodeConfig, RuleSanitizationReport,
-        RunMode, SkippedProxyEntry, effective_match_only_target,
+        ClashConfig, CompatibilityReport, ProxyGroupConfig, ProxyGroupType, ProxyNodeConfig,
+        RuleSanitizationReport, RunMode, SkippedProxyEntry, effective_match_only_target,
         uri::{
             is_proxy_uri_token, parse_subscription_uris, parse_subscription_uris_best_effort,
             proxy_node_dedup_key, redact_sensitive_text, try_decode_base64_uri_list,
         },
     },
     crypto::tls::build_tls_client_config,
-    dns::FakeIpDnsEngine,
-    engine::build_outbounds,
     error::{ProxyError, Result},
     outbound::DynOutbound,
     platform::{keystore::SecretVault, socket_protect::global_socket_protector},
     router::Router,
 };
+#[cfg(test)]
+use crate::{dns::FakeIpDnsEngine, engine::build_outbounds};
+#[cfg(test)]
+use uuid::Uuid;
 
 const INDEX_FILE: &str = "profiles_index.json";
 const MAX_SUBSCRIPTION_BYTES: usize = 8 * 1024 * 1024;
@@ -78,6 +89,8 @@ pub struct NodeMutationReport {
     pub skipped_unsupported: Vec<SkippedProxyEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule_sanitization: Option<RuleSanitizationReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compatibility_report: Option<CompatibilityReport>,
     pub total_nodes: usize,
     pub selected_groups: HashMap<String, String>,
     #[serde(skip)]
@@ -169,6 +182,14 @@ pub struct ProfileMetadata {
     pub last_skipped_count: usize,
     #[serde(default)]
     pub last_filtered_rule_count: usize,
+    #[serde(default)]
+    pub last_emptied_group_count: usize,
+    #[serde(default)]
+    pub last_pruned_provider_count: usize,
+    #[serde(default)]
+    pub last_rewritten_rule_count: usize,
+    #[serde(default)]
+    pub last_downgraded_group_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub match_only_fallback_target: Option<String>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -177,6 +198,52 @@ pub struct ProfileMetadata {
     pub rule_preset: Option<RulePreset>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub custom_rules_backup: Vec<String>,
+}
+
+impl ProfileMetadata {
+    /// Update all persistent compatibility diagnostic summary counters from a `CompatibilityReport`.
+    pub fn apply_compat_report(
+        &mut self,
+        cfg: &ClashConfig,
+        compat: Option<&CompatibilityReport>,
+        smart_cn_applied: bool,
+    ) {
+        if let Some(c) = compat {
+            self.last_skipped_count = c.skipped_proxies.len();
+            self.last_emptied_group_count = c.emptied_groups.len();
+            self.last_downgraded_group_count = c.downgraded_groups.len();
+            self.last_pruned_provider_count = if smart_cn_applied {
+                0
+            } else {
+                c.pruned_rule_providers.len()
+            };
+            self.last_filtered_rule_count = if smart_cn_applied {
+                0
+            } else {
+                c.filtered_rule_count
+            };
+            self.last_rewritten_rule_count = if smart_cn_applied {
+                0
+            } else {
+                c.rewritten_rules.len()
+            };
+            self.match_only_fallback_target = if smart_cn_applied {
+                effective_match_only_target(cfg)
+            } else {
+                c.match_only_fallback_target
+                    .clone()
+                    .or_else(|| effective_match_only_target(cfg))
+            };
+        } else {
+            self.last_skipped_count = 0;
+            self.last_filtered_rule_count = 0;
+            self.last_emptied_group_count = 0;
+            self.last_pruned_provider_count = 0;
+            self.last_rewritten_rule_count = 0;
+            self.last_downgraded_group_count = 0;
+            self.match_only_fallback_target = effective_match_only_target(cfg);
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -225,7 +292,7 @@ pub struct ProfilesSnapshot {
     pub profiles: Vec<ProfileMetadata>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 pub struct CreateProfileSpec {
     pub name: String,
     pub yaml: Option<String>,
@@ -234,6 +301,8 @@ pub struct CreateProfileSpec {
     pub auto_update_interval_secs: Option<u64>,
     #[serde(default = "default_activate_true")]
     pub activate: bool,
+    #[serde(default, alias = "strict-compat")]
+    pub strict_compat: bool,
 }
 
 fn default_activate_true() -> bool {
@@ -787,22 +856,7 @@ pub fn validate_profile_config(
     cfg: &ClashConfig,
     extra_ca_der: &[CertificateDer<'static>],
 ) -> Result<(usize, usize)> {
-    cfg.validate()?;
-    let dns = Arc::new(FakeIpDnsEngine::with_extra_ca(
-        &cfg.dns_with_merged_hosts(),
-        extra_ca_der,
-    )?);
-    let outbounds = build_outbounds(&cfg.proxies, extra_ca_der)?;
-    let router = Router::with_providers_and_mmdb(
-        cfg.mode,
-        outbounds,
-        &cfg.proxy_groups,
-        &cfg.rules,
-        &cfg.rule_providers,
-        None,
-        dns,
-    )?;
-    Ok((cfg.proxies.len(), router.rules_snapshot().len()))
+    validate_profile_config_with_context(cfg, extra_ca_der, None, None)
 }
 
 fn build_synthesized_config_from_nodes(mut nodes: Vec<ProxyNodeConfig>) -> Result<ClashConfig> {
@@ -860,9 +914,23 @@ pub fn synthesize_config_from_uris(uris_payload: &str) -> Result<ClashConfig> {
 pub fn synthesize_config_from_uris_sanitized(
     uris_payload: &str,
 ) -> Result<(ClashConfig, Vec<SkippedProxyEntry>)> {
+    let (cfg, compat) = synthesize_config_from_uris_with_compat(uris_payload, false)?;
+    Ok((cfg, compat.skipped_proxies))
+}
+
+/// Synthesize a complete, validated `ClashConfig` from share URIs with full `CompatibilityReport`
+/// and optional `strict_compat` enforcement.
+pub fn synthesize_config_from_uris_with_compat(
+    uris_payload: &str,
+    strict_compat: bool,
+) -> Result<(ClashConfig, CompatibilityReport)> {
     let (nodes, skipped) = parse_subscription_uris_best_effort(uris_payload)?;
+    let compat = CompatibilityReport::from_skipped_proxies(skipped);
+    if strict_compat {
+        compat.check_strict()?;
+    }
     let cfg = build_synthesized_config_from_nodes(nodes)?;
-    Ok((cfg, skipped))
+    Ok((cfg, compat))
 }
 
 /// Parse a subscription response body as either full Clash Meta YAML or Base64/plain share URIs.
@@ -894,11 +962,28 @@ pub fn parse_subscription_payload_sanitized_with_report(
     Vec<SkippedProxyEntry>,
     Option<RuleSanitizationReport>,
 )> {
+    let (cfg, yaml, compat, rule_report) =
+        parse_subscription_payload_with_compat(raw_body, extra_ca_der, None, None, false)?;
+    Ok((cfg, yaml, compat.skipped_proxies, rule_report))
+}
+
+pub fn parse_subscription_payload_with_compat(
+    raw_body: &str,
+    extra_ca_der: &[CertificateDer<'static>],
+    state_dir: Option<&Path>,
+    mmdb_path: Option<&Path>,
+    strict_compat: bool,
+) -> Result<(
+    ClashConfig,
+    String,
+    CompatibilityReport,
+    Option<RuleSanitizationReport>,
+)> {
     let (kind, normalized) = classify_import_input(raw_body)?;
     match kind {
         ImportInputKind::ClashYaml => {
-            let (mut cfg, skipped, rule_report) =
-                ClashConfig::from_yaml_str_sanitized_with_report(&normalized)?;
+            let (mut cfg, compat) =
+                ClashConfig::from_yaml_str_with_compat(&normalized, strict_compat)?;
             cfg.secret = None;
             cfg.allow_lan = false;
             cfg.bind_address = "127.0.0.1".to_string();
@@ -910,22 +995,24 @@ pub fn parse_subscription_payload_sanitized_with_report(
                 cfg.mixed_port,
             );
             if cfg.proxies.is_empty() {
-                let detail = if skipped.is_empty() {
+                let detail = if compat.skipped_proxies.is_empty() {
                     "subscription Clash YAML contains 0 proxy nodes".to_string()
                 } else {
                     format!(
                         "subscription Clash YAML contains 0 supported proxy nodes ({} unsupported/invalid entries skipped)",
-                        skipped.len()
+                        compat.skipped_proxies.len()
                     )
                 };
                 return Err(ProxyError::Config(detail));
             }
-            validate_profile_config(&cfg, extra_ca_der)?;
+            validate_profile_config_with_context(&cfg, extra_ca_der, state_dir, mmdb_path)?;
             let persisted_yaml = cfg.to_yaml_string()?;
-            Ok((cfg, persisted_yaml, skipped, Some(rule_report)))
+            let rule_report = compat.rule_sanitization_report();
+            Ok((cfg, persisted_yaml, compat, Some(rule_report)))
         }
         ImportInputKind::ShareUris | ImportInputKind::Base64UriList => {
-            let (mut cfg, skipped) = synthesize_config_from_uris_sanitized(&normalized)?;
+            let (mut cfg, compat) =
+                synthesize_config_from_uris_with_compat(&normalized, strict_compat)?;
             cfg.secret = None;
             cfg.allow_lan = false;
             cfg.bind_address = "127.0.0.1".to_string();
@@ -936,9 +1023,9 @@ pub fn parse_subscription_payload_sanitized_with_report(
                 &cfg.external_controller,
                 cfg.mixed_port,
             );
-            validate_profile_config(&cfg, extra_ca_der)?;
+            validate_profile_config_with_context(&cfg, extra_ca_der, state_dir, mmdb_path)?;
             let yaml = cfg.to_yaml_string()?;
-            Ok((cfg, yaml, skipped, None))
+            Ok((cfg, yaml, compat, None))
         }
         ImportInputKind::HttpsSubscriptionUrl => Err(ProxyError::Config(
             "subscription payload unexpectedly contained another URL instead of nodes or YAML"
@@ -1018,7 +1105,7 @@ impl ProfileManager {
                     p.manual_proxy_count = expected_manual;
                     dirty = true;
                 }
-                if let Ok(mut cfg) = ClashConfig::from_file(&yaml_path) {
+                if let Ok((_, mut cfg, _)) = read_config_with_backup_recovery(&yaml_path) {
                     if p.group_count != cfg.proxy_groups.len() {
                         p.group_count = cfg.proxy_groups.len();
                         dirty = true;
@@ -1150,7 +1237,7 @@ impl ProfileManager {
                 for p in &mut idx.profiles {
                     let sanitized = sanitize_profile_id(&p.id);
                     let yaml_path = profiles_dir.join(format!("{sanitized}.yaml"));
-                    if let Ok(cfg) = ClashConfig::from_file(&yaml_path) {
+                    if let Ok((_, cfg, _)) = read_config_with_backup_recovery(&yaml_path) {
                         for g in &cfg.proxy_groups {
                             if g.group_type != ProxyGroupType::Select {
                                 continue;
@@ -1207,6 +1294,10 @@ impl ProfileManager {
                     rule_count,
                     last_skipped_count: 0,
                     last_filtered_rule_count: 0,
+                    last_emptied_group_count: 0,
+                    last_pruned_provider_count: 0,
+                    last_rewritten_rule_count: 0,
+                    last_downgraded_group_count: 0,
                     match_only_fallback_target: None,
                     selected_groups: default_selected_groups_for_config(
                         &starter_cfg,
@@ -1276,19 +1367,26 @@ impl ProfileManager {
         self.profile_yaml_path(&id)
     }
 
+    /// Read and strictly parse `<id>.yaml`, automatically recovering from `<id>.yaml.bak`
+    /// if the primary file is missing, unreadable, or corrupt. Returns `(yaml, cfg, recovered_from_backup)`.
+    pub fn read_profile_yaml(&self, id: &str) -> Result<(String, ClashConfig, bool)> {
+        let path = self.profile_yaml_path(id);
+        read_config_with_backup_recovery(&path)
+    }
+
     pub fn load_active_config(&self) -> Result<(ClashConfig, PathBuf)> {
         let path = self.active_profile_path();
-        if !path.exists() {
+        let backup = path.with_extension("yaml.bak");
+        if !path.exists() && !backup.exists() {
             let starter = ClashConfig::default_starter_yaml();
             write_atomic_with_backup(&path, &starter)?;
         }
-        let cfg = ClashConfig::from_file(&path)?;
+        let (_, cfg, _) = read_config_with_backup_recovery(&path)?;
         Ok((cfg, path))
     }
 
     pub fn load_profile_config_by_id(&self, id: &str) -> Option<ClashConfig> {
-        let path = self.profile_yaml_path(id);
-        ClashConfig::from_file(&path).ok()
+        self.read_profile_yaml(id).ok().map(|(_, cfg, _)| cfg)
     }
 
     pub fn list_active_nodes_redacted(&self) -> Result<Vec<ProxyNodeConfig>> {
@@ -1565,6 +1663,8 @@ impl ProfileManager {
                 p.rule_preset = Some(next_preset);
                 if next_preset == RulePreset::SmartCn {
                     p.last_filtered_rule_count = 0;
+                    p.last_rewritten_rule_count = 0;
+                    p.last_pruned_provider_count = 0;
                 }
                 p.match_only_fallback_target = effective_match_only_target(&cfg);
                 p.custom_rules_backup = backup;
@@ -1614,6 +1714,7 @@ impl ProfileManager {
                 }
                 p.last_error = None;
                 p.last_filtered_rule_count = 0;
+                p.last_rewritten_rule_count = 0;
                 p.match_only_fallback_target = effective_match_only_target(&cfg);
                 p.rule_preset = Some(RulePreset::Custom);
                 p.custom_rules_backup = cleaned;
@@ -1707,7 +1808,7 @@ impl ProfileManager {
                 p.last_updated_ms = now_unix_ms();
             }
             p.last_error = None;
-            p.match_only_fallback_target = effective_match_only_target(cfg);
+            p.apply_compat_report(cfg, None, false);
             p.rule_preset = Some(detected_preset);
             if detected_preset == RulePreset::Custom {
                 p.custom_rules_backup = cfg.rules.clone();
@@ -1730,6 +1831,16 @@ impl ProfileManager {
         deduplicate: bool,
         auto_select: bool,
     ) -> Result<NodeMutationReport> {
+        self.import_nodes_to_active_with_compat(raw_uris_or_b64, deduplicate, auto_select, false)
+    }
+
+    pub fn import_nodes_to_active_with_compat(
+        &self,
+        raw_uris_or_b64: &str,
+        deduplicate: bool,
+        auto_select: bool,
+        strict_compat: bool,
+    ) -> Result<NodeMutationReport> {
         let (kind, normalized_payload) = classify_import_input(raw_uris_or_b64)
             .map_err(|e| ProxyError::config_clean(redact_sensitive_text(&e.to_string())))?;
         if !matches!(
@@ -1745,6 +1856,10 @@ impl ProfileManager {
         let (parsed_nodes, skipped_unsupported) =
             parse_subscription_uris_best_effort(&normalized_payload)
                 .map_err(|e| ProxyError::config_clean(redact_sensitive_text(&e.to_string())))?;
+        let compat = CompatibilityReport::from_skipped_proxies(skipped_unsupported.clone());
+        if strict_compat {
+            compat.check_strict()?;
+        }
 
         let (mut cfg, path) = self.load_active_config()?;
         let mut existing_dedup: HashMap<String, String> = cfg
@@ -1842,6 +1957,7 @@ impl ProfileManager {
             skipped_duplicates,
             skipped_unsupported,
             rule_sanitization: None,
+            compatibility_report: Some(compat),
             total_nodes: cfg.proxies.len(),
             selected_groups,
             config: cfg,
@@ -1879,6 +1995,27 @@ impl ProfileManager {
         auto_select: bool,
         auto_update_interval_secs: Option<u64>,
     ) -> Result<NodeMutationReport> {
+        self.import_unified_input_with_compat(
+            raw_input,
+            profile_name_hint,
+            deduplicate,
+            auto_select,
+            auto_update_interval_secs,
+            false,
+        )
+        .await
+    }
+
+    /// Unified import entrypoint with explicit `strict_compat` control.
+    pub async fn import_unified_input_with_compat(
+        &self,
+        raw_input: &str,
+        profile_name_hint: Option<&str>,
+        deduplicate: bool,
+        auto_select: bool,
+        auto_update_interval_secs: Option<u64>,
+        strict_compat: bool,
+    ) -> Result<NodeMutationReport> {
         let (kind, normalized) = classify_import_input(raw_input)
             .map_err(|e| ProxyError::config_clean(redact_sensitive_text(&e.to_string())))?;
         let deeplink_name = extract_clash_deeplink_name(raw_input);
@@ -1888,23 +2025,33 @@ impl ProfileManager {
             .or(deeplink_name.as_deref());
 
         match kind {
-            ImportInputKind::ShareUris | ImportInputKind::Base64UriList => {
-                self.import_nodes_to_active(raw_input, deduplicate, auto_select)
-            }
+            ImportInputKind::ShareUris | ImportInputKind::Base64UriList => self
+                .import_nodes_to_active_with_compat(
+                    raw_input,
+                    deduplicate,
+                    auto_select,
+                    strict_compat,
+                ),
             ImportInputKind::ClashYaml => {
-                let (mut cfg, skipped_unsupported, mut rule_report) =
-                    ClashConfig::from_yaml_str_sanitized_with_report(&normalized).map_err(|e| {
-                        ProxyError::config_clean(redact_sensitive_text(&e.to_string()))
-                    })?;
+                let (mut cfg, mut compat) =
+                    ClashConfig::from_yaml_str_with_compat(&normalized, strict_compat).map_err(
+                        |e| ProxyError::config_clean(redact_sensitive_text(&e.to_string())),
+                    )?;
                 // Sanitize external template `tun.enable` so non-Admin cold restarts never fail on Wintun.
                 cfg.tun.enable = false;
                 let mut skipped_duplicates = 0usize;
                 if deduplicate {
                     let (removed, _) = deduplicate_config_in_place(&mut cfg, &mut HashMap::new());
                     skipped_duplicates = removed.len();
-                    rule_report.match_fallback_target = effective_match_only_target(&cfg);
-                    rule_report.match_only_fallback = rule_report.match_fallback_target.is_some();
+                    let eff_match = effective_match_only_target(&cfg);
+                    compat.match_only_fallback = eff_match.is_some();
+                    if eff_match.is_some() {
+                        compat.match_only_fallback_target = eff_match;
+                    }
                 }
+                let rule_report = compat.rule_sanitization_report();
+                let skipped_unsupported = compat.skipped_proxies.clone();
+
                 let (proxy_count, rule_count) = validate_profile_config(&cfg, &self.extra_ca_der)
                     .map_err(|e| {
                     ProxyError::config_clean(redact_sensitive_text(&e.to_string()))
@@ -1955,21 +2102,14 @@ impl ProfileManager {
                             subscription_url: None,
                             auto_update_interval_secs: None,
                             activate: should_activate,
+                            strict_compat: false,
                         })
                         .await?;
-                    if !skipped_unsupported.is_empty()
-                        || rule_report.filtered_rule_count > 0
-                        || rule_report.match_fallback_target.is_some()
-                    {
-                        meta.last_skipped_count = skipped_unsupported.len();
-                        meta.last_filtered_rule_count = rule_report.filtered_rule_count;
-                        meta.match_only_fallback_target = rule_report.match_fallback_target.clone();
+                    if compat.has_issues() {
+                        meta.apply_compat_report(&cfg, Some(&compat), false);
                         let mut idx = self.index.lock();
                         if let Some(p) = idx.profiles.iter_mut().find(|p| p.id == meta.id) {
-                            p.last_skipped_count = skipped_unsupported.len();
-                            p.last_filtered_rule_count = rule_report.filtered_rule_count;
-                            p.match_only_fallback_target =
-                                rule_report.match_fallback_target.clone();
+                            p.apply_compat_report(&cfg, Some(&compat), false);
                             if let Err(e) =
                                 save_index_atomic(&self.profiles_dir.join(INDEX_FILE), &idx)
                             {
@@ -1993,6 +2133,7 @@ impl ProfileManager {
                         skipped_duplicates,
                         skipped_unsupported,
                         rule_sanitization: Some(rule_report),
+                        compatibility_report: Some(compat),
                         total_nodes,
                         selected_groups: report_sel,
                         config: report_cfg,
@@ -2021,9 +2162,7 @@ impl ProfileManager {
                         p.group_count = cfg.proxy_groups.len();
                         p.manual_proxy_count = 0;
                         p.rule_count = rule_count;
-                        p.last_skipped_count = skipped_unsupported.len();
-                        p.last_filtered_rule_count = rule_report.filtered_rule_count;
-                        p.match_only_fallback_target = rule_report.match_fallback_target.clone();
+                        p.apply_compat_report(&cfg, Some(&compat), false);
                         p.last_updated_ms = now_unix_ms();
                         p.last_error = None;
                         p.rule_preset = Some(detected_preset);
@@ -2046,6 +2185,7 @@ impl ProfileManager {
                     skipped_duplicates,
                     skipped_unsupported,
                     rule_sanitization: Some(rule_report),
+                    compatibility_report: Some(compat),
                     total_nodes: cfg.proxies.len(),
                     selected_groups,
                     config: cfg,
@@ -2087,14 +2227,15 @@ impl ProfileManager {
                 };
                 let should_activate = auto_select || was_empty_starter;
 
-                let (meta, activated_cfg, skipped_unsupported, rule_sanitization) = self
-                    .create_profile_full(CreateProfileSpec {
+                let (meta, activated_cfg, compat, rule_sanitization) = self
+                    .create_profile_with_compat(CreateProfileSpec {
                         name: sub_name,
                         yaml: None,
                         uris: None,
                         subscription_url: Some(normalized.clone()),
                         auto_update_interval_secs: effective_interval,
                         activate: should_activate,
+                        strict_compat,
                     })
                     .await
                     .map_err(|e| {
@@ -2102,6 +2243,7 @@ impl ProfileManager {
                             .replace(&normalized, "***REDACTED_URL***");
                         ProxyError::config_clean(safe)
                     })?;
+                let skipped_unsupported = compat.skipped_proxies.clone();
 
                 let (added_nodes, cfg, selected_groups) = if let Some(new_cfg) = activated_cfg {
                     let added: Vec<String> = new_cfg
@@ -2111,9 +2253,7 @@ impl ProfileManager {
                         .collect();
                     (added, new_cfg, meta.selected_groups)
                 } else {
-                    let imported_cfg = std::fs::read_to_string(self.profile_yaml_path(&meta.id))
-                        .ok()
-                        .and_then(|y| ClashConfig::from_yaml_str(&y).ok());
+                    let imported_cfg = self.load_profile_config_by_id(&meta.id);
                     let added: Vec<String> = imported_cfg
                         .as_ref()
                         .map(|c| c.proxies.iter().map(|n| n.name().to_string()).collect())
@@ -2135,6 +2275,7 @@ impl ProfileManager {
                     skipped_duplicates: 0,
                     skipped_unsupported,
                     rule_sanitization,
+                    compatibility_report: Some(compat),
                     total_nodes,
                     selected_groups,
                     config: cfg,
@@ -2298,6 +2439,7 @@ impl ProfileManager {
             skipped_duplicates: 0,
             skipped_unsupported: Vec::new(),
             rule_sanitization: None,
+            compatibility_report: None,
             total_nodes: cfg.proxies.len(),
             selected_groups,
             config: cfg,
@@ -2373,6 +2515,7 @@ impl ProfileManager {
             skipped_duplicates: 0,
             skipped_unsupported: Vec::new(),
             rule_sanitization: None,
+            compatibility_report: None,
             total_nodes: cfg.proxies.len(),
             selected_groups,
             config: cfg,
@@ -2427,6 +2570,7 @@ impl ProfileManager {
             skipped_duplicates,
             skipped_unsupported: Vec::new(),
             rule_sanitization: None,
+            compatibility_report: None,
             total_nodes: cfg.proxies.len(),
             selected_groups,
             config: cfg,
@@ -2435,37 +2579,18 @@ impl ProfileManager {
 
     pub fn load_profile_yaml(&self, id: &str) -> Result<String> {
         let path = self.profile_yaml_path(id);
-        if !path.exists() {
+        let backup = path.with_extension("yaml.bak");
+        if !path.exists() && !backup.exists() {
             return Err(ProxyError::Config(format!("profile '{id}' not found")));
         }
-        Ok(fs::read_to_string(path)?)
+        let (raw, _, _) = read_config_with_backup_recovery(&path)?;
+        Ok(raw)
     }
 
     pub fn set_active_profile(&self, id: &str) -> Result<ClashConfig> {
-        {
-            let idx = self.index.lock();
-            if !idx.profiles.iter().any(|p| p.id == id) {
-                return Err(ProxyError::Config(format!("profile '{id}' does not exist")));
-            }
-        }
-        let yaml = self.load_profile_yaml(id)?;
-        let cfg = ClashConfig::from_yaml_str(&yaml)?;
-        validate_profile_config(&cfg, &self.extra_ca_der)?;
-        let manual_proxy_count = self.load_manual_overlay(id).proxies.len();
-
-        {
-            let mut idx = self.index.lock();
-            idx.active_profile_id = id.to_string();
-            if let Some(p) = idx.profiles.iter_mut().find(|p| p.id == id) {
-                p.group_count = cfg.proxy_groups.len();
-                p.manual_proxy_count = manual_proxy_count;
-                p.selected_groups = default_selected_groups_for_config(&cfg, &p.selected_groups);
-            }
-            if !cfg.proxies.is_empty() {
-                idx.onboarding_completed = true;
-            }
-            save_index_atomic(&self.profiles_dir.join(INDEX_FILE), &idx)?;
-        }
+        let prepared = self.prepare_activate_profile(id, None, None)?;
+        let cfg = prepared.config.clone();
+        let _ = self.commit_prepared_activation(prepared)?;
         Ok(cfg)
     }
 
@@ -2536,133 +2661,27 @@ impl ProfileManager {
         Vec<SkippedProxyEntry>,
         Option<RuleSanitizationReport>,
     )> {
-        let clean_name = spec.name.trim();
-        if clean_name.is_empty() {
-            return Err(ProxyError::Config("profile name cannot be empty".into()));
-        }
+        let (meta, cfg, compat, rule_report) = self.create_profile_with_compat(spec).await?;
+        Ok((meta, cfg, compat.skipped_proxies, rule_report))
+    }
 
-        let id = format!("prof-{}", &Uuid::new_v4().simple().to_string()[..12]);
-        let fallback_proxy = self.fallback_proxy_outbound();
-        let (kind, cfg, yaml_str, redacted_url, userinfo, skipped_unsupported, rule_report) =
-            if let Some(raw_sub_url) = spec.subscription_url.as_deref().map(str::trim)
-                && !raw_sub_url.is_empty()
-            {
-                let (body, uinfo) = fetch_subscription_http_with_proxy(
-                    raw_sub_url,
-                    &self.extra_ca_der,
-                    fallback_proxy.as_ref(),
-                )
-                .await
-                .map_err(|e| {
-                    let safe = redact_sensitive_text(&e.to_string())
-                        .replace(raw_sub_url, "***REDACTED_URL***");
-                    ProxyError::config_clean(safe)
-                })?;
-                let (parsed_cfg, normalized_yaml, skipped, r_rep) =
-                    parse_subscription_payload_sanitized_with_report(&body, &self.extra_ca_der)
-                        .map_err(|e| {
-                            ProxyError::config_clean(redact_sensitive_text(&e.to_string()))
-                        })?;
-                self.vault
-                    .put_secret(&Self::sub_vault_key(&id), raw_sub_url)
-                    .map_err(ProxyError::Io)?;
-                (
-                    ProfileKind::Subscription,
-                    parsed_cfg,
-                    normalized_yaml,
-                    Some(redact_subscription_url(raw_sub_url)),
-                    uinfo,
-                    skipped,
-                    r_rep,
-                )
-            } else if let Some(raw_uris) = spec.uris.as_deref().map(str::trim)
-                && !raw_uris.is_empty()
-            {
-                let (parsed_cfg, skipped) = synthesize_config_from_uris_sanitized(raw_uris)
-                    .map_err(|e| ProxyError::config_clean(redact_sensitive_text(&e.to_string())))?;
-                let yaml = parsed_cfg.to_yaml_string()?;
-                (
-                    ProfileKind::ShareUris,
-                    parsed_cfg,
-                    yaml,
-                    None,
-                    None,
-                    skipped,
-                    None,
-                )
-            } else if let Some(raw_yaml) = spec.yaml.as_deref().map(str::trim)
-                && !raw_yaml.is_empty()
-            {
-                let (mut parsed_cfg, skipped, r_rep) =
-                    ClashConfig::from_yaml_str_sanitized_with_report(raw_yaml).map_err(|e| {
-                        ProxyError::config_clean(redact_sensitive_text(&e.to_string()))
-                    })?;
-                parsed_cfg.tun.enable = false;
-                let persisted_yaml = parsed_cfg.to_yaml_string()?;
-                (
-                    ProfileKind::LocalYaml,
-                    parsed_cfg,
-                    persisted_yaml,
-                    None,
-                    None,
-                    skipped,
-                    Some(r_rep),
-                )
-            } else {
-                return Err(ProxyError::Config(
-                    "must provide one of 'subscription_url', 'uris', or 'yaml'".into(),
-                ));
-            };
-
-        let (proxy_count, rule_count) = validate_profile_config(&cfg, &self.extra_ca_der)
-            .map_err(|e| ProxyError::config_clean(redact_sensitive_text(&e.to_string())))?;
-        write_atomic_with_backup(&self.profile_yaml_path(&id), &yaml_str)?;
-
-        let selected_groups = default_selected_groups_for_config(&cfg, &HashMap::new());
-        let detected_preset = classify_rule_preset(&cfg);
-        let custom_rules_backup = if detected_preset == RulePreset::Custom {
-            cfg.rules.clone()
-        } else {
-            Vec::new()
-        };
-        let meta = ProfileMetadata {
-            id: id.clone(),
-            name: clean_name.to_string(),
-            kind,
-            subscription_url_redacted: redacted_url,
-            auto_update_interval_secs: match spec.auto_update_interval_secs {
-                None | Some(0) => None,
-                Some(secs) => Some(secs.max(60)),
-            },
-            last_updated_ms: now_unix_ms(),
-            last_error: None,
-            userinfo,
-            proxy_count,
-            manual_proxy_count: 0,
-            group_count: cfg.proxy_groups.len(),
-            rule_count,
-            last_skipped_count: skipped_unsupported.len(),
-            last_filtered_rule_count: rule_report.as_ref().map_or(0, |r| r.filtered_rule_count),
-            match_only_fallback_target: effective_match_only_target(&cfg),
-            selected_groups,
-            rule_preset: Some(detected_preset),
-            custom_rules_backup,
-        };
-
-        {
-            let mut idx = self.index.lock();
-            idx.profiles.push(meta.clone());
-            if spec.activate {
-                idx.active_profile_id = id;
-            }
-            if proxy_count > 0 {
-                idx.onboarding_completed = true;
-            }
-            save_index_atomic(&self.profiles_dir.join(INDEX_FILE), &idx)?;
-        }
-
-        let activated_cfg = if spec.activate { Some(cfg) } else { None };
-        Ok((meta, activated_cfg, skipped_unsupported, rule_report))
+    pub async fn create_profile_with_compat(
+        &self,
+        spec: CreateProfileSpec,
+    ) -> Result<(
+        ProfileMetadata,
+        Option<ClashConfig>,
+        CompatibilityReport,
+        Option<RuleSanitizationReport>,
+    )> {
+        let prepared = self.prepare_create_profile(spec, None, None).await?;
+        let activate = prepared.activate;
+        let cfg = prepared.config.clone();
+        let compat = prepared.compatibility_report.clone();
+        let rule_report = prepared.rule_sanitization.clone();
+        let meta = self.commit_prepared_create(prepared)?;
+        let activated_cfg = if activate { Some(cfg) } else { None };
+        Ok((meta, activated_cfg, compat, rule_report))
     }
 
     /// Refresh an HTTPS subscription profile.
@@ -2685,222 +2704,44 @@ impl ProfileManager {
         bool,
         Option<RuleSanitizationReport>,
     )> {
-        let exists = {
-            let idx = self.index.lock();
-            idx.profiles
-                .iter()
-                .find(|p| p.id == id)
-                .cloned()
-                .ok_or_else(|| ProxyError::Config(format!("profile '{id}' not found")))?
-        };
-        if exists.kind != ProfileKind::Subscription {
-            return Err(ProxyError::Config(format!(
-                "profile '{}' is not an HTTPS subscription profile",
-                exists.name
-            )));
-        }
+        let (meta, cfg, is_active, _, rule_report) =
+            self.refresh_subscription_with_compat(id, false).await?;
+        Ok((meta, cfg, is_active, rule_report))
+    }
 
-        let raw_url = self
-            .vault
-            .get_secret(&Self::sub_vault_key(id))
-            .map_err(ProxyError::Io)?
-            .ok_or_else(|| {
-                ProxyError::Config(format!(
-                    "subscription URL missing from OS SecretVault for profile '{id}'"
-                ))
-            })?;
-
-        struct FetchedSubscriptionPayload {
-            cfg: ClashConfig,
-            yaml: String,
-            uinfo: Option<SubscriptionUserInfo>,
-            skipped: Vec<SkippedProxyEntry>,
-            rule_report: Option<RuleSanitizationReport>,
-        }
-
-        let fallback_proxy = self.fallback_proxy_outbound();
-        let outcome: Result<FetchedSubscriptionPayload> = async {
-            let (body, uinfo) = fetch_subscription_http_with_proxy(
-                &raw_url,
-                &self.extra_ca_der,
-                fallback_proxy.as_ref(),
-            )
-            .await?;
-            let (cfg, yaml, skipped, rule_report) =
-                parse_subscription_payload_sanitized_with_report(&body, &self.extra_ca_der)?;
-            Ok(FetchedSubscriptionPayload {
-                cfg,
-                yaml,
-                uinfo,
-                skipped,
-                rule_report,
-            })
-        }
-        .await;
-
-        match outcome {
-            Ok(FetchedSubscriptionPayload {
-                mut cfg,
-                mut yaml,
-                uinfo,
-                skipped,
-                mut rule_report,
-            }) => {
-                let prev_cfg = ClashConfig::from_file(self.profile_yaml_path(id)).ok();
-                let mut cfg_mutated = false;
-
-                let overlay = self.load_manual_overlay(id);
-                if !overlay.proxies.is_empty() {
-                    let mut manual_names = Vec::with_capacity(overlay.proxies.len());
-                    for manual_node in &overlay.proxies {
-                        if let Some(pos) = cfg
-                            .proxies
-                            .iter()
-                            .position(|p| p.name() == manual_node.name())
-                        {
-                            cfg.proxies[pos] = manual_node.clone();
-                        } else {
-                            cfg.proxies.push(manual_node.clone());
-                        }
-                        manual_names.push(manual_node.name().to_string());
-                    }
-                    attach_nodes_and_update_selections(
-                        &mut cfg,
-                        &manual_names,
-                        &mut HashMap::new(),
-                        None,
-                        false,
-                    );
-                    for (m_name, extra_groups) in &overlay.group_attachments {
-                        for grp_name in extra_groups {
-                            if let Some(grp) =
-                                cfg.proxy_groups.iter_mut().find(|g| &g.name == grp_name)
-                                && !grp.proxies.iter().any(|m| m == m_name)
-                            {
-                                insert_before_builtins(&mut grp.proxies, m_name);
-                            }
-                        }
-                    }
-                    cfg_mutated = true;
-                }
-                let manual_proxy_count = overlay.proxies.len();
-
-                let mut fresh_custom_backup: Option<Vec<String>> = None;
-                let mut smart_cn_applied = false;
-                if exists.rule_preset == Some(RulePreset::SmartCn) && !is_smart_cn_rule_list(&cfg) {
-                    fresh_custom_backup = Some(cfg.rules.clone());
-                    if cfg.proxy_groups.is_empty() {
-                        let mut proxies: Vec<String> =
-                            cfg.proxies.iter().map(|n| n.name().to_string()).collect();
-                        proxies.push("DIRECT".to_string());
-                        cfg.proxy_groups.push(ProxyGroupConfig {
-                            name: "PROXY".to_string(),
-                            group_type: ProxyGroupType::Select,
-                            proxies,
-                            url: "http://www.gstatic.com/generate_204".to_string(),
-                            interval: 300,
-                            tolerance: 50,
-                            strategy: None,
-                        });
-                    }
-                    let primary = primary_proxy_group_for_config(&cfg);
-                    cfg.rules = ClashConfig::smart_cn_rules_for_group(&primary);
-                    if cfg.dns.direct_nameserver.is_empty() {
-                        cfg.dns.direct_nameserver =
-                            crate::config::default_smart_cn_direct_nameservers();
-                    }
-                    smart_cn_applied = true;
-                    rule_report = None;
-                    cfg_mutated = true;
-                }
-
-                if let Some(ref prev) = prev_cfg
-                    && cfg.mode != prev.mode
-                {
-                    cfg.mode = prev.mode;
-                    cfg_mutated = true;
-                }
-
-                if cfg_mutated {
-                    yaml = cfg.to_yaml_string()?;
-                }
-
-                let (proxy_count, rule_count) = validate_profile_config(&cfg, &self.extra_ca_der)?;
-                write_atomic_with_backup(&self.profile_yaml_path(id), &yaml)?;
-                self.last_attempt_ms.lock().remove(id);
-
-                let live_router_sel = self
-                    .router_slot
-                    .read()
-                    .as_ref()
-                    .and_then(|w| w.upgrade())
-                    .map(|slot| slot.read().manual_selections_snapshot())
-                    .unwrap_or_default();
-
-                let detected_preset = classify_rule_preset(&cfg);
-                let mut idx = self.index.lock();
-                let is_active = idx.active_profile_id == id;
-                let mut updated_meta = None;
-                for p in &mut idx.profiles {
-                    if p.id == id {
-                        let mut prev_selected = p.selected_groups.clone();
-                        if is_active {
-                            for (k, v) in &live_router_sel {
-                                prev_selected.insert(k.clone(), v.clone());
-                            }
-                        }
-                        p.last_updated_ms = now_unix_ms();
-                        p.last_error = None;
-                        p.proxy_count = proxy_count;
-                        p.group_count = cfg.proxy_groups.len();
-                        p.manual_proxy_count = manual_proxy_count;
-                        p.rule_count = rule_count;
-                        p.last_skipped_count = skipped.len();
-                        p.last_filtered_rule_count = if smart_cn_applied {
-                            0
-                        } else {
-                            rule_report.as_ref().map_or(0, |r| r.filtered_rule_count)
-                        };
-                        p.match_only_fallback_target = effective_match_only_target(&cfg);
-                        p.rule_preset = Some(detected_preset);
-                        if let Some(backup) = fresh_custom_backup {
-                            p.custom_rules_backup = backup;
-                        } else if detected_preset == RulePreset::Custom {
-                            p.custom_rules_backup = cfg.rules.clone();
-                        }
-                        p.selected_groups =
-                            default_selected_groups_for_config(&cfg, &prev_selected);
-                        if uinfo.is_some() {
-                            p.userinfo = uinfo.clone();
-                        }
-                        updated_meta = Some(p.clone());
-                        break;
-                    }
-                }
-                save_index_atomic(&self.profiles_dir.join(INDEX_FILE), &idx)?;
-                Ok((updated_meta.unwrap_or(exists), cfg, is_active, rule_report))
-            }
+    pub async fn refresh_subscription_with_compat(
+        &self,
+        id: &str,
+        strict_compat: bool,
+    ) -> Result<(
+        ProfileMetadata,
+        ClashConfig,
+        bool,
+        CompatibilityReport,
+        Option<RuleSanitizationReport>,
+    )> {
+        let prepared = match self
+            .prepare_refresh_subscription(id, strict_compat, None, None)
+            .await
+        {
+            Ok(p) => p,
             Err(err) => {
-                self.last_attempt_ms
-                    .lock()
-                    .insert(id.to_string(), now_unix_ms());
-                let cleaned_err = ProxyError::config_clean(
-                    redact_sensitive_text(&err.to_string()).replace(&raw_url, "***REDACTED_URL***"),
-                );
-                let safe_err = cleaned_err.to_string();
-                let mut idx = self.index.lock();
-                for p in &mut idx.profiles {
-                    if p.id == id {
-                        p.last_error = Some(safe_err.clone());
-                        break;
-                    }
-                }
-                if let Err(e) = save_index_atomic(&self.profiles_dir.join(INDEX_FILE), &idx) {
-                    tracing::warn!("failed saving subscription error state to index: {e}");
-                }
-                Err(cleaned_err)
+                self.record_profile_error(id, &err.to_string());
+                return Err(err);
             }
-        }
+        };
+        let is_active = self.active_profile_id() == id;
+        let cfg = prepared.config.clone();
+        let compat = prepared.compatibility_report.clone();
+        let rule_report = prepared.rule_sanitization.clone();
+        let meta = match self.commit_prepared_refresh(prepared) {
+            Ok(m) => m,
+            Err(err) => {
+                self.record_profile_error(id, &err.to_string());
+                return Err(err);
+            }
+        };
+        Ok((meta, cfg, is_active, compat, rule_report))
     }
 
     /// Return IDs of active subscription profiles whose `auto_update_interval_secs` has elapsed,
@@ -3280,7 +3121,7 @@ fn deduplicate_config_in_place(
 
 static ATOMIC_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-fn write_atomic_with_backup(target: &Path, content: &str) -> Result<()> {
+fn write_atomic_raw(target: &Path, content: &str) -> Result<()> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -3308,6 +3149,11 @@ fn write_atomic_with_backup(target: &Path, content: &str) -> Result<()> {
         f.write_all(content.as_bytes())?;
         f.sync_all()?;
     }
+    fs::rename(&tmp, target)?;
+    Ok(())
+}
+
+fn write_atomic_with_backup(target: &Path, content: &str) -> Result<()> {
     if target.exists() {
         let bak = target.with_extension("yaml.bak");
         if fs::copy(target, &bak).is_ok() {
@@ -3318,8 +3164,45 @@ fn write_atomic_with_backup(target: &Path, content: &str) -> Result<()> {
             }
         }
     }
-    fs::rename(&tmp, target)?;
-    Ok(())
+    write_atomic_raw(target, content)
+}
+
+/// Read and strictly parse a profile YAML file, automatically recovering from `<id>.yaml.bak`
+/// when `<id>.yaml` is missing, unreadable, corrupt, or fails strict `ClashConfig::from_yaml_str`.
+/// When recovery succeeds, atomically heals `<id>.yaml` without clobbering the healthy `.yaml.bak`.
+fn read_config_with_backup_recovery(primary_path: &Path) -> Result<(String, ClashConfig, bool)> {
+    let primary_err = match fs::read_to_string(primary_path) {
+        Ok(raw) => match ClashConfig::from_yaml_str(&raw) {
+            Ok(cfg) => return Ok((raw, cfg, false)),
+            Err(e) => e,
+        },
+        Err(e) => ProxyError::Config(format!(
+            "failed reading config {}: {e}",
+            primary_path.display()
+        )),
+    };
+
+    let backup_path = primary_path.with_extension("yaml.bak");
+    if backup_path.exists()
+        && let Ok(bak_raw) = fs::read_to_string(&backup_path)
+        && let Ok(bak_cfg) = ClashConfig::from_yaml_str(&bak_raw)
+    {
+        tracing::warn!(
+            primary = %primary_path.display(),
+            backup = %backup_path.display(),
+            "Primary profile YAML missing or corrupt; automatically recovered from .yaml.bak"
+        );
+        if let Err(heal_err) = write_atomic_raw(primary_path, &bak_raw) {
+            tracing::warn!(
+                primary = %primary_path.display(),
+                error = %heal_err,
+                "Failed persisting recovered primary profile YAML"
+            );
+        }
+        return Ok((bak_raw, bak_cfg, true));
+    }
+
+    Err(primary_err)
 }
 
 fn save_index_atomic(index_path: &Path, index: &ProfileIndex) -> Result<()> {
@@ -4335,6 +4218,7 @@ mod tests {
                 subscription_url: Some(sub_url.clone()),
                 auto_update_interval_secs: Some(3600),
                 activate: true,
+                strict_compat: false,
             })
             .await
             .unwrap();
@@ -4498,6 +4382,21 @@ rules:
         assert_eq!(report.total_nodes, 2);
         assert_eq!(report.config.mode, RunMode::Rule);
         assert_eq!(report.config.mixed_port, 7890);
+        // Empty regional filter group `HK-Empty` must fail closed to `["REJECT"]` (never cross-region backfill).
+        let hk_empty = report
+            .config
+            .proxy_groups
+            .iter()
+            .find(|g| g.name == "HK-Empty")
+            .expect("HK-Empty group present");
+        assert_eq!(hk_empty.proxies, vec!["REJECT".to_string()]);
+        let compat = report
+            .compatibility_report
+            .as_ref()
+            .expect("compatibility_report attached");
+        assert_eq!(compat.emptied_groups.len(), 1);
+        assert_eq!(compat.emptied_groups[0].name, "HK-Empty");
+        assert_eq!(compat.emptied_groups[0].fallback, "REJECT");
 
         // Reload from disk via strict `ClashConfig::from_file` (`load_active_config`) to guarantee
         // subsequent app restarts never fail on persisted subscription YAML.
@@ -5091,6 +4990,7 @@ rules:
                 subscription_url: Some(sub_url),
                 auto_update_interval_secs: Some(3600),
                 activate: true,
+                strict_compat: false,
             })
             .await
             .unwrap();
@@ -5161,6 +5061,7 @@ rules:
                 subscription_url: None,
                 auto_update_interval_secs: None,
                 activate: true,
+                strict_compat: false,
             })
             .await
             .unwrap();

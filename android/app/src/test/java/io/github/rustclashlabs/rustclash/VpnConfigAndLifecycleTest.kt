@@ -16,20 +16,28 @@ import io.github.rustclashlabs.rustclash.ui.model.UiJsonParsers
 import io.github.rustclashlabs.rustclash.vpn.NativeBridge
 import io.github.rustclashlabs.rustclash.vpn.NativeLibraryLoader
 import io.github.rustclashlabs.rustclash.vpn.NetworkCallbackLifecycle
+import io.github.rustclashlabs.rustclash.vpn.NetworkHealthSignals
+import io.github.rustclashlabs.rustclash.vpn.NetworkHealthState
+import io.github.rustclashlabs.rustclash.vpn.NetworkHealthTracker
 import io.github.rustclashlabs.rustclash.vpn.NodeImportSupport
 import io.github.rustclashlabs.rustclash.vpn.POST_SLEEP_UNDERLYING_RESYNC_MIN_SCREEN_OFF_MS
 import io.github.rustclashlabs.rustclash.vpn.PerAppMode
 import io.github.rustclashlabs.rustclash.vpn.PerAppVpnPolicy
 import io.github.rustclashlabs.rustclash.vpn.RustClashVpnService
+import io.github.rustclashlabs.rustclash.vpn.TUN_SELF_HEAL_COOLDOWN_MS
 import io.github.rustclashlabs.rustclash.vpn.UnderlyingNetworkTracker
 import io.github.rustclashlabs.rustclash.vpn.VpnLifecycleState
+import io.github.rustclashlabs.rustclash.vpn.VpnRecoveryGuard
 import io.github.rustclashlabs.rustclash.vpn.VpnRoutePlan
 import io.github.rustclashlabs.rustclash.vpn.VpnRoutePlanner
 import io.github.rustclashlabs.rustclash.vpn.VpnServiceLifecycleCoordinator
 import io.github.rustclashlabs.rustclash.vpn.VpnSessionConfig
 import io.github.rustclashlabs.rustclash.vpn.VpnStateTracker
+import io.github.rustclashlabs.rustclash.vpn.WAKE_HANDOFF_RECOVERY_COOLDOWN_MS
 import io.github.rustclashlabs.rustclash.vpn.WakeupPhysicalNetworkCandidate
+import io.github.rustclashlabs.rustclash.vpn.evaluateNetworkHealth
 import io.github.rustclashlabs.rustclash.vpn.isGlobalUnicastIpv6Address
+import io.github.rustclashlabs.rustclash.vpn.parseNetworkHealthSignalsFromStatusJson
 import io.github.rustclashlabs.rustclash.vpn.selectBestWakeupPhysicalCandidate
 import io.github.rustclashlabs.rustclash.vpn.shouldResyncUnderlyingOnScreenWake
 import kotlinx.coroutines.CoroutineScope
@@ -4359,5 +4367,1028 @@ class VpnConfigAndLifecycleTest {
         assertEquals(303L, tracker.currentActiveHandle())
         tracker.onUnderlyingLost(303L)
         assertEquals(0L, tracker.currentActiveHandle())
+    }
+
+    @Test
+    fun setUnderlyingNetworksFailureOrExceptionDoesNotMarkResyncSucceededAndRetriesBoundedly() {
+        // 1. pulseUnderlyingNetworksOnce inspects both Boolean returns and exceptions
+        val okPulse = RustClashVpnService.pulseUnderlyingNetworksOnce(
+            applyNull = { true },
+            applyTarget = { true },
+        )
+        assertTrue(okPulse.succeeded)
+        assertEquals(true, okPulse.resetApplied)
+        assertEquals(true, okPulse.bindApplied)
+        assertNull(okPulse.error)
+
+        val bindFalsePulse = RustClashVpnService.pulseUnderlyingNetworksOnce(
+            applyNull = { true },
+            applyTarget = { false },
+        )
+        assertFalse("setUnderlyingNetworks([target]) == false must NOT mark resync succeeded", bindFalsePulse.succeeded)
+        assertEquals(true, bindFalsePulse.resetApplied)
+        assertEquals(false, bindFalsePulse.bindApplied)
+        assertNotNull(bindFalsePulse.error)
+
+        val nullFalsePulse = RustClashVpnService.pulseUnderlyingNetworksOnce(
+            applyNull = { false },
+            applyTarget = { true },
+        )
+        assertFalse("setUnderlyingNetworks(null) == false must NOT mark resync succeeded", nullFalsePulse.succeeded)
+        assertEquals(false, nullFalsePulse.resetApplied)
+        assertEquals(true, nullFalsePulse.bindApplied)
+
+        val throwingPulse = RustClashVpnService.pulseUnderlyingNetworksOnce(
+            applyNull = { true },
+            applyTarget = { throw SecurityException("vpn interface detached") },
+        )
+        assertFalse(throwingPulse.succeeded)
+        assertEquals(true, throwingPulse.resetApplied)
+        assertEquals(false, throwingPulse.bindApplied)
+        assertTrue(throwingPulse.error!!.contains("vpn interface detached"))
+
+        // 2. applyUnderlyingNetworksOnce captures false and exceptions cleanly
+        assertTrue(RustClashVpnService.applyUnderlyingNetworksOnce { true }.succeeded)
+        assertFalse(RustClashVpnService.applyUnderlyingNetworksOnce { false }.succeeded)
+        assertFalse(
+            RustClashVpnService.applyUnderlyingNetworksOnce {
+                throw IllegalStateException("binder dead")
+            }.succeeded,
+        )
+
+        // 3. Bounded backoff retry: persistent false runs initial + 2 retries [1500ms, 4000ms] and NEVER marks succeeded
+        runBlocking {
+            val slept = mutableListOf<Long>()
+            val failedAttempts = mutableListOf<Triple<Int, Boolean, Boolean>>()
+            val succeededAttempts = mutableListOf<Int>()
+            val finalRes = RustClashVpnService.executeBoundedUnderlyingApplyWithRetry(
+                sleepFn = { ms -> slept.add(ms) },
+                shouldContinue = { true },
+                attemptApply = {
+                    RustClashVpnService.pulseUnderlyingNetworksOnce(
+                        applyNull = { true },
+                        applyTarget = { false },
+                    )
+                },
+                onAttemptFailed = { attempt, willRetry, res ->
+                    failedAttempts.add(Triple(attempt, willRetry, res.succeeded))
+                },
+                onSucceeded = { attempt, _ -> succeededAttempts.add(attempt) },
+            )
+            assertFalse(finalRes.succeeded)
+            assertEquals(listOf(1_500L, 4_000L), slept)
+            assertEquals(
+                listOf(
+                    Triple(1, true, false),
+                    Triple(2, true, false),
+                    Triple(3, false, false),
+                ),
+                failedAttempts,
+            )
+            assertTrue("onSucceeded must never fire when setUnderlyingNetworks keeps returning false", succeededAttempts.isEmpty())
+        }
+
+        // 4. Bounded backoff retry: succeeds on attempt 2 -> stops before attempt 3
+        runBlocking {
+            val slept = mutableListOf<Long>()
+            var callCount = 0
+            val succeededAttempts = mutableListOf<Int>()
+            val failedAttempts = mutableListOf<Int>()
+            val res = RustClashVpnService.executeBoundedUnderlyingApplyWithRetry(
+                sleepFn = { ms -> slept.add(ms) },
+                shouldContinue = { true },
+                attemptApply = {
+                    callCount++
+                    RustClashVpnService.applyUnderlyingNetworksOnce { callCount >= 2 }
+                },
+                onAttemptFailed = { attempt, _, _ -> failedAttempts.add(attempt) },
+                onSucceeded = { attempt, _ -> succeededAttempts.add(attempt) },
+            )
+            assertTrue(res.succeeded)
+            assertEquals(listOf(1_500L), slept)
+            assertEquals(listOf(1), failedAttempts)
+            assertEquals(listOf(2), succeededAttempts)
+        }
+    }
+
+    @Test
+    fun actionScreenOnExecutesUnderlyingResyncStrictlyBeforeLowPowerModeExit() {
+        runBlocking {
+            // 1. Standard wake: resync MUST execute strictly before exiting low-power mode
+            val events = mutableListOf<String>()
+            RustClashVpnService.executeScreenOnWakeActions(
+                shouldResyncUnderlying = true,
+                hasActiveSession = true,
+                isNativeLoaded = true,
+                isScreenStillInteractive = { true },
+                resyncUnderlying = { events.add("resync") },
+                setNativeLowPowerMode = { lowPower -> events.add("lowPower($lowPower)") },
+                captureOverdueSliceIfNeeded = { events.add("slice") },
+            )
+            assertEquals(listOf("resync", "lowPower(false)", "slice"), events)
+
+            // 2. If screen turns off again while resync is running, re-checked interactive flag keeps lowPower=true
+            val reLockedEvents = mutableListOf<String>()
+            var interactive = true
+            RustClashVpnService.executeScreenOnWakeActions(
+                shouldResyncUnderlying = true,
+                hasActiveSession = true,
+                isNativeLoaded = true,
+                isScreenStillInteractive = { interactive },
+                resyncUnderlying = {
+                    reLockedEvents.add("resync")
+                    interactive = false
+                },
+                setNativeLowPowerMode = { lowPower -> reLockedEvents.add("lowPower($lowPower)") },
+            )
+            assertEquals(listOf("resync", "lowPower(true)"), reLockedEvents)
+
+            // 3. Even if resync throws, low-power mode transition still runs safely
+            val afterErrEvents = mutableListOf<String>()
+            RustClashVpnService.executeScreenOnWakeActions(
+                shouldResyncUnderlying = true,
+                hasActiveSession = true,
+                isNativeLoaded = true,
+                isScreenStillInteractive = { true },
+                resyncUnderlying = {
+                    afterErrEvents.add("resync-throw")
+                    throw IllegalStateException("transient binder failure")
+                },
+                setNativeLowPowerMode = { lowPower -> afterErrEvents.add("lowPower($lowPower)") },
+            )
+            assertEquals(listOf("resync-throw", "lowPower(false)"), afterErrEvents)
+        }
+    }
+
+    @Test
+    fun underlyingNetworkTrackerAndVpnStateTrackerExposeValidationAndApplyStatusFaithfully() {
+        val netTracker = UnderlyingNetworkTracker(singleBestMatchingMode = false)
+        assertFalse(netTracker.currentIsValidated())
+
+        // Initial validated Wi-Fi link
+        val initDecision = netTracker.onUnderlyingCandidate(
+            networkHandle = 500L,
+            isVpnTransport = false,
+            isWifi = true,
+            isCellular = false,
+            isEthernet = false,
+            isValidated = true,
+            hasIpv6 = true,
+        )
+        assertTrue(initDecision.isValidated)
+        assertTrue(netTracker.currentIsValidated())
+
+        // Captive portal / dead link loses NET_CAPABILITY_VALIDATED on the same handle:
+        // must faithfully flip currentIsValidated() -> false without gratuitous TUN/socket teardown
+        val unvalidatedDecision = netTracker.onUnderlyingCandidate(
+            networkHandle = 500L,
+            isVpnTransport = false,
+            isWifi = true,
+            isCellular = false,
+            isEthernet = false,
+            isValidated = false,
+            hasIpv6 = true,
+        )
+        assertFalse(unvalidatedDecision.updateUnderlyingNetworks)
+        assertFalse(unvalidatedDecision.triggerSessionRecovery)
+        assertFalse(unvalidatedDecision.isValidated)
+        assertFalse(netTracker.currentIsValidated())
+
+        // Validation recovers on same handle -> faithfully flips back to true
+        val revalidatedDecision = netTracker.onUnderlyingCandidate(
+            networkHandle = 500L,
+            isVpnTransport = false,
+            isWifi = true,
+            isCellular = false,
+            isEthernet = false,
+            isValidated = true,
+            hasIpv6 = true,
+        )
+        assertTrue(revalidatedDecision.isValidated)
+        assertTrue(netTracker.currentIsValidated())
+
+        // VpnStateTracker exposes validation, apply failure, and health state while keeping VpnLifecycleState clean
+        val stateTracker = VpnStateTracker()
+        stateTracker.onStartRequested()
+        assertEquals(VpnLifecycleState.STARTING, stateTracker.state)
+        assertEquals(NetworkHealthState.CHECKING, stateTracker.networkHealthState)
+
+        stateTracker.onUnderlyingNetworkStateChanged(activeHandle = 500L, isValidated = false)
+        stateTracker.onUnderlyingApplyResult(false)
+        stateTracker.onRunning()
+        assertEquals(VpnLifecycleState.RUNNING, stateTracker.state)
+        assertEquals(500L, stateTracker.activeUnderlyingHandle)
+        assertFalse(stateTracker.isUnderlyingValidated)
+        assertFalse(stateTracker.lastUnderlyingApplySucceeded)
+        assertEquals(NetworkHealthState.NO_INTERNET, stateTracker.networkHealthState)
+
+        stateTracker.onUnderlyingLost()
+        assertEquals(VpnLifecycleState.RECONNECTING, stateTracker.state)
+        assertEquals(0L, stateTracker.activeUnderlyingHandle)
+        assertFalse(stateTracker.isUnderlyingValidated)
+        assertEquals(NetworkHealthState.NO_INTERNET, stateTracker.networkHealthState)
+
+        stateTracker.onStopped()
+        assertEquals(VpnLifecycleState.DISCONNECTED, stateTracker.state)
+        assertTrue(stateTracker.lastUnderlyingApplySucceeded)
+        assertEquals(NetworkHealthState.HEALTHY, stateTracker.networkHealthState)
+    }
+
+    @Test
+    fun evaluateNetworkHealthCoversAllStatesAndSuppressesScreenOffOemFreezeFalseAlarms() {
+        // 1. Healthy baseline while RUNNING
+        assertEquals(
+            NetworkHealthState.HEALTHY,
+            evaluateNetworkHealth(
+                NetworkHealthSignals(
+                    vpnState = VpnLifecycleState.RUNNING,
+                    tunAlive = true,
+                    activeHandle = 100L,
+                    isUnderlyingValidated = true,
+                    recentDirectAttempts = 20,
+                    recentDirectFailures = 1,
+                    recentProxyAttempts = 10,
+                    recentProxyFailures = 1,
+                ),
+            ),
+        )
+
+        // 2. Startup / resync checking states
+        assertEquals(
+            NetworkHealthState.CHECKING,
+            evaluateNetworkHealth(NetworkHealthSignals(vpnState = VpnLifecycleState.STARTING)),
+        )
+        assertEquals(
+            NetworkHealthState.CHECKING,
+            evaluateNetworkHealth(
+                NetworkHealthSignals(
+                    vpnState = VpnLifecycleState.RUNNING,
+                    activeHandle = 100L,
+                    isResyncInProgress = true,
+                ),
+            ),
+        )
+
+        // 3. TUN_ERROR when tunAlive == false or protectFailuresDelta > 0 (takes highest precedence, even screen-off)
+        assertEquals(
+            NetworkHealthState.TUN_ERROR,
+            evaluateNetworkHealth(
+                NetworkHealthSignals(
+                    vpnState = VpnLifecycleState.RUNNING,
+                    tunAlive = false,
+                    activeHandle = 100L,
+                    isUnderlyingValidated = true,
+                    isScreenInteractive = false,
+                ),
+            ),
+        )
+        assertEquals(
+            NetworkHealthState.TUN_ERROR,
+            evaluateNetworkHealth(
+                NetworkHealthSignals(
+                    vpnState = VpnLifecycleState.RUNNING,
+                    tunAlive = true,
+                    protectFailuresDelta = 1L,
+                    activeHandle = 100L,
+                    isUnderlyingValidated = true,
+                ),
+            ),
+        )
+
+        // 4. NO_INTERNET: activeHandle == 0L, !isUnderlyingValidated, or systemic DIRECT+DNS failures
+        assertEquals(
+            NetworkHealthState.NO_INTERNET,
+            evaluateNetworkHealth(
+                NetworkHealthSignals(
+                    vpnState = VpnLifecycleState.RUNNING,
+                    activeHandle = 0L,
+                    isUnderlyingValidated = true,
+                ),
+            ),
+        )
+        assertEquals(
+            NetworkHealthState.NO_INTERNET,
+            evaluateNetworkHealth(
+                NetworkHealthSignals(
+                    vpnState = VpnLifecycleState.RUNNING,
+                    activeHandle = 100L,
+                    isUnderlyingValidated = false,
+                ),
+            ),
+        )
+        assertEquals(
+            NetworkHealthState.NO_INTERNET,
+            evaluateNetworkHealth(
+                NetworkHealthSignals(
+                    vpnState = VpnLifecycleState.RUNNING,
+                    activeHandle = 100L,
+                    isUnderlyingValidated = true,
+                    recentDirectAttempts = 8,
+                    recentDirectFailures = 6,
+                    consecutiveDirectFailures = 3,
+                    recentDnsFailures = 3,
+                    recentProxyAttempts = 5,
+                    recentProxyFailures = 5,
+                    consecutiveProxyFailures = 5,
+                    isScreenInteractive = true,
+                ),
+            ),
+        )
+
+        // 5. DEGRADED_PROXY: physical + DIRECT healthy while consecutiveProxyFailures >= 3 or high rate (>= 4 attempts)
+        assertEquals(
+            NetworkHealthState.DEGRADED_PROXY,
+            evaluateNetworkHealth(
+                NetworkHealthSignals(
+                    vpnState = VpnLifecycleState.RUNNING,
+                    activeHandle = 100L,
+                    isUnderlyingValidated = true,
+                    recentDirectAttempts = 20,
+                    recentDirectFailures = 1,
+                    recentDnsFailures = 0,
+                    recentProxyAttempts = 3,
+                    recentProxyFailures = 3,
+                    consecutiveProxyFailures = 3,
+                ),
+            ),
+        )
+        assertEquals(
+            NetworkHealthState.DEGRADED_PROXY,
+            evaluateNetworkHealth(
+                NetworkHealthSignals(
+                    vpnState = VpnLifecycleState.RUNNING,
+                    activeHandle = 100L,
+                    isUnderlyingValidated = true,
+                    recentDirectAttempts = 0,
+                    recentDirectFailures = 0,
+                    recentProxyAttempts = 4,
+                    recentProxyFailures = 3,
+                    consecutiveProxyFailures = 1,
+                ),
+            ),
+        )
+        // Below proxy degradation threshold -> remains HEALTHY
+        assertEquals(
+            NetworkHealthState.HEALTHY,
+            evaluateNetworkHealth(
+                NetworkHealthSignals(
+                    vpnState = VpnLifecycleState.RUNNING,
+                    activeHandle = 100L,
+                    isUnderlyingValidated = true,
+                    recentProxyAttempts = 3,
+                    recentProxyFailures = 2,
+                    consecutiveProxyFailures = 2,
+                ),
+            ),
+        )
+
+        // 6. Screen-off / Doze / MagicOS EPERM OEM-freeze suppression MUST NOT false-alarm
+        assertEquals(
+            NetworkHealthState.HEALTHY,
+            evaluateNetworkHealth(
+                NetworkHealthSignals(
+                    vpnState = VpnLifecycleState.RUNNING,
+                    activeHandle = 100L,
+                    isUnderlyingValidated = true,
+                    recentDirectAttempts = 24,
+                    recentDirectFailures = 14,
+                    consecutiveDirectFailures = 5,
+                    recentDnsFailures = 4,
+                    recentProxyAttempts = 6,
+                    recentProxyFailures = 5,
+                    consecutiveProxyFailures = 5,
+                    isScreenInteractive = false,
+                    hasOsFirewallEpermEvidence = true,
+                ),
+            ),
+        )
+        assertEquals(
+            NetworkHealthState.HEALTHY,
+            evaluateNetworkHealth(
+                NetworkHealthSignals(
+                    vpnState = VpnLifecycleState.RUNNING,
+                    activeHandle = 100L,
+                    isUnderlyingValidated = true,
+                    recentProxyAttempts = 6,
+                    recentProxyFailures = 5,
+                    consecutiveProxyFailures = 5,
+                    isScreenInteractive = true,
+                    isDeviceIdleDoze = true,
+                ),
+            ),
+        )
+        // Post-sleep (60m MagicOS lock-screen UID firewall) with diluted DIRECT failures + EPERM -> suppressed!
+        assertEquals(
+            NetworkHealthState.HEALTHY,
+            evaluateNetworkHealth(
+                NetworkHealthSignals(
+                    vpnState = VpnLifecycleState.RUNNING,
+                    activeHandle = 100L,
+                    isUnderlyingValidated = true,
+                    recentDirectAttempts = 40,
+                    recentDirectFailures = 10,
+                    recentDnsFailures = 3,
+                    recentProxyAttempts = 6,
+                    recentProxyFailures = 4,
+                    consecutiveProxyFailures = 4,
+                    isScreenInteractive = true,
+                    screenOffDurationMs = 3_600_000L,
+                    hasOsFirewallEpermEvidence = true,
+                ),
+            ),
+        )
+        // Genuine proxy outage after 60m sleep while DIRECT stayed healthy (no EPERM) -> STILL detects DEGRADED_PROXY!
+        assertEquals(
+            NetworkHealthState.DEGRADED_PROXY,
+            evaluateNetworkHealth(
+                NetworkHealthSignals(
+                    vpnState = VpnLifecycleState.RUNNING,
+                    activeHandle = 100L,
+                    isUnderlyingValidated = true,
+                    recentDirectAttempts = 40,
+                    recentDirectFailures = 1,
+                    recentDnsFailures = 0,
+                    recentProxyAttempts = 6,
+                    recentProxyFailures = 5,
+                    consecutiveProxyFailures = 4,
+                    isScreenInteractive = true,
+                    screenOffDurationMs = 3_600_000L,
+                    hasOsFirewallEpermEvidence = false,
+                ),
+            ),
+        )
+
+        // 7. JSON parsing & NetworkHealthTracker integration (both flat and nested passiveHealth schemas)
+        val nestedStatusJson = """
+            {
+              "running": true,
+              "tunAlive": true,
+              "lastNetworkHandle": 9163,
+              "protectFailures": 0,
+              "passiveHealth": {
+                "direct_attempts": 15,
+                "direct_failures": 0,
+                "proxy_attempts": 5,
+                "proxy_failures": 4,
+                "consecutive_proxy_failures": 3,
+                "consecutive_direct_failures": 0
+              }
+            }
+        """.trimIndent()
+        val parsedSignals = parseNetworkHealthSignalsFromStatusJson(
+            rawStatusJson = nestedStatusJson,
+            vpnState = VpnLifecycleState.RUNNING,
+            isUnderlyingValidated = true,
+        )
+        assertEquals(9163L, parsedSignals.activeHandle)
+        assertEquals(3, parsedSignals.consecutiveProxyFailures)
+        assertEquals(NetworkHealthState.DEGRADED_PROXY, evaluateNetworkHealth(parsedSignals))
+
+        val healthTracker = NetworkHealthTracker()
+        healthTracker.resetSession(NetworkHealthState.CHECKING)
+        val deadTunJson = """{"running":true,"tunAlive":false,"lastNetworkHandle":9163,"protectFailures":0}"""
+        assertEquals(
+            NetworkHealthState.TUN_ERROR,
+            healthTracker.evaluateStatusJsonAndRecord(
+                rawStatusJson = deadTunJson,
+                vpnState = VpnLifecycleState.RUNNING,
+                activeHandleOverride = 9163L,
+                isUnderlyingValidated = true,
+            ),
+        )
+        assertFalse(healthTracker.lastTunAlive)
+
+        // Cumulative protectFailures > 0 stays TUN_ERROR across repeated polls until session resets
+        healthTracker.resetSession(NetworkHealthState.CHECKING)
+        val protectFailJson = """{"running":true,"tunAlive":true,"lastNetworkHandle":9163,"protectFailures":2}"""
+        assertEquals(
+            NetworkHealthState.TUN_ERROR,
+            healthTracker.evaluateStatusJsonAndRecord(
+                rawStatusJson = protectFailJson,
+                vpnState = VpnLifecycleState.RUNNING,
+                activeHandleOverride = 9163L,
+                isUnderlyingValidated = true,
+            ),
+        )
+        assertEquals(
+            NetworkHealthState.TUN_ERROR,
+            healthTracker.evaluateStatusJsonAndRecord(
+                rawStatusJson = protectFailJson,
+                vpnState = VpnLifecycleState.RUNNING,
+                activeHandleOverride = 9163L,
+                isUnderlyingValidated = true,
+            ),
+        )
+    }
+
+    @Test
+    fun vpnRecoveryGuardEnforcesScreenOnOnlyAndCooldownBoundsForWakeAndDeadTunSelfHeal() {
+        val guard = VpnRecoveryGuard()
+        assertEquals(30_000L, WAKE_HANDOFF_RECOVERY_COOLDOWN_MS)
+        assertEquals(300_000L, TUN_SELF_HEAL_COOLDOWN_MS)
+
+        // 1. Wake/handoff recovery: NEVER runs during screen-off or Doze
+        assertFalse(guard.tryConsumeWakeHandoffRecovery(10_000L, isScreenInteractive = false, isDeviceIdleDoze = false))
+        assertFalse(guard.tryConsumeWakeHandoffRecovery(10_000L, isScreenInteractive = true, isDeviceIdleDoze = true))
+        // Allowed once screen-on & not Doze, then blocked for 30s
+        assertTrue(guard.tryConsumeWakeHandoffRecovery(10_000L, isScreenInteractive = true, isDeviceIdleDoze = false))
+        assertFalse(guard.tryConsumeWakeHandoffRecovery(39_999L, isScreenInteractive = true, isDeviceIdleDoze = false))
+        assertTrue(guard.tryConsumeWakeHandoffRecovery(40_000L, isScreenInteractive = true, isDeviceIdleDoze = false))
+
+        // 2. Dead-TUN self-heal: NEVER runs when healthy, stopped, screen-off, or Doze
+        assertFalse(
+            guard.tryConsumeTunSelfHeal(
+                nowElapsedMs = 100_000L,
+                isScreenInteractive = true,
+                isDeviceIdleDoze = false,
+                isSessionRunning = true,
+                tunAlive = true,
+            ),
+        )
+        assertFalse(
+            guard.tryConsumeTunSelfHeal(
+                nowElapsedMs = 100_000L,
+                isScreenInteractive = false,
+                isDeviceIdleDoze = false,
+                isSessionRunning = true,
+                tunAlive = false,
+            ),
+        )
+        assertFalse(
+            guard.tryConsumeTunSelfHeal(
+                nowElapsedMs = 100_000L,
+                isScreenInteractive = true,
+                isDeviceIdleDoze = true,
+                isSessionRunning = true,
+                tunAlive = false,
+            ),
+        )
+        assertFalse(
+            guard.tryConsumeTunSelfHeal(
+                nowElapsedMs = 100_000L,
+                isScreenInteractive = true,
+                isDeviceIdleDoze = false,
+                isSessionRunning = false,
+                tunAlive = false,
+            ),
+        )
+        // Allowed once when tunAlive == false & screen-on & running; blocked for full 5 min cooldown
+        assertTrue(
+            guard.tryConsumeTunSelfHeal(
+                nowElapsedMs = 100_000L,
+                isScreenInteractive = true,
+                isDeviceIdleDoze = false,
+                isSessionRunning = true,
+                tunAlive = false,
+            ),
+        )
+        assertFalse(
+            guard.tryConsumeTunSelfHeal(
+                nowElapsedMs = 399_999L,
+                isScreenInteractive = true,
+                isDeviceIdleDoze = false,
+                isSessionRunning = true,
+                tunAlive = false,
+            ),
+        )
+        assertTrue(
+            guard.tryConsumeTunSelfHeal(
+                nowElapsedMs = 400_000L,
+                isScreenInteractive = true,
+                isDeviceIdleDoze = false,
+                isSessionRunning = true,
+                tunAlive = false,
+            ),
+        )
+    }
+
+    @Test
+    fun parseImportAndRefreshSummariesParseFullCompatibilityReportAndLegacyFallbacks() {
+        // 1. Full CompatibilityReport on import (exact android_jni.rs schema)
+        val fullImportJson = """
+            {
+              "ok": true,
+              "count": 4,
+              "addedNodes": ["HK-SS", "SG-VLESS", "JP-Trojan", "US-Hy2"],
+              "totalNodes": 4,
+              "skippedDuplicates": 1,
+              "skippedUnsupported": [
+                {"name": "Bad-Snell", "protocol": "snell", "reason": "snell protocol unsupported"}
+              ],
+              "ruleSanitization": {
+                "inputRuleCount": 12,
+                "keptRuleCount": 9,
+                "filteredRuleCount": 3,
+                "synthesizedMatchFallback": false,
+                "matchOnlyFallback": false,
+                "matchFallbackTarget": null,
+                "warningSummary": "Filtered 3 unsupported rules"
+              },
+              "compatibilityReport": {
+                "skippedProxies": [
+                  {"name": "Bad-Snell", "protocol": "snell", "reason": "snell protocol unsupported"},
+                  {"name": "Old-WG", "protocol": "wireguard", "reason": "wireguard password=super_secret_pw unsupported"}
+                ],
+                "prunedRuleProviders": [
+                  {"name": "reject_mrs", "providerType": "http", "format": "mrs", "reason": "binary mrs rule-provider unsupported"},
+                  {"name": "local_file", "providerType": "file", "format": "yaml", "reason": "local file rule-provider blocked"}
+                ],
+                "emptiedGroups": [
+                  {"name": "Snell-Only", "reason": "all_members_unsupported", "fallback": "REJECT", "detail": "all members skipped; fail-closed REJECT"}
+                ],
+                "rewrittenRules": [
+                  {"originalRule": "DOMAIN-SUFFIX,ads.example,Snell-Only", "originalTarget": "Snell-Only", "rewrittenTarget": "REJECT", "reason": "group emptied"}
+                ],
+                "downgradedGroups": [
+                  {"name": "Chain-Relay", "originalType": "relay", "mappedType": "select", "reason": "relay downgraded to select", "strictViolation": true}
+                ],
+                "inputRuleCount": 12,
+                "keptRuleCount": 9,
+                "filteredRuleCount": 3,
+                "synthesizedMatchFallback": false,
+                "matchOnlyFallback": false,
+                "matchOnlyFallbackTarget": null,
+                "warningSummary": "2 skipped proxies, 1 emptied group, 2 pruned providers",
+                "hasIssues": true
+              }
+            }
+        """.trimIndent()
+
+        val importSum = UiJsonParsers.parseImportSummary(fullImportJson, "机场主力")
+        assertNotNull(importSum)
+        assertFalse(importSum!!.isRefresh)
+        assertEquals("机场主力", importSum.profileName)
+        assertEquals(4, importSum.addedNodes)
+        assertEquals(1, importSum.skippedDuplicates)
+        assertEquals(2, importSum.skippedUnsupportedTotal)
+        assertEquals(2, importSum.skippedGroups.size)
+        assertTrue(importSum.hasCompatibilityIssues)
+
+        val impCompat = importSum.compatibilityReport
+        assertTrue(impCompat.hasIssues)
+        assertEquals(2, impCompat.skippedProxies.size)
+        assertEquals("Snell", impCompat.skippedProxies[0].protocol)
+        assertEquals("WireGuard", impCompat.skippedProxies[1].protocol)
+        assertFalse("Secrets in compat reasons must be redacted", impCompat.skippedProxies[1].reason.contains("super_secret_pw"))
+        assertEquals(2, impCompat.prunedRuleProviders.size)
+        assertEquals("reject_mrs", impCompat.prunedRuleProviders[0].name)
+        assertEquals("http", impCompat.prunedRuleProviders[0].providerType)
+        assertEquals("mrs", impCompat.prunedRuleProviders[0].format)
+        assertEquals(1, impCompat.emptiedGroups.size)
+        assertEquals("Snell-Only", impCompat.emptiedGroups[0].name)
+        assertEquals("REJECT", impCompat.emptiedGroups[0].fallback)
+        assertEquals(1, impCompat.rewrittenRules.size)
+        assertEquals("Snell-Only", impCompat.rewrittenRules[0].originalTarget)
+        assertEquals("REJECT", impCompat.rewrittenRules[0].rewrittenTarget)
+        assertEquals(1, impCompat.downgradedGroups.size)
+        assertEquals("Chain-Relay", impCompat.downgradedGroups[0].name)
+        assertEquals("relay", impCompat.downgradedGroups[0].originalType)
+        assertEquals("select", impCompat.downgradedGroups[0].mappedType)
+        assertTrue(impCompat.downgradedGroups[0].strictViolation)
+        assertEquals(12, impCompat.inputRuleCount)
+        assertEquals(9, impCompat.keptRuleCount)
+        assertEquals(3, impCompat.filteredRuleCount)
+        assertFalse(impCompat.matchOnlyFallback)
+        assertNull(impCompat.matchOnlyFallbackTarget)
+        assertEquals("2 skipped proxies, 1 emptied group, 2 pruned providers", impCompat.warningSummary)
+
+        // 2. Full CompatibilityReport on refresh including matchOnlyFallbackTarget
+        val fullRefreshJson = """
+            {
+              "ok": true,
+              "auditScore": 84,
+              "auditGrade": "B",
+              "refreshedProfile": {
+                "id": "sub-1",
+                "name": "香港专线",
+                "proxy_count": 10,
+                "rule_count": 1,
+                "manual_proxy_count": 1
+              },
+              "diff": {
+                "added_proxies": [{"name": "HK-09"}],
+                "removed_proxies": ["HK-01"],
+                "changed_proxies": [],
+                "newly_insecure_nodes": ["HK-09"],
+                "rules_prev_count": 40,
+                "rules_next_count": 1
+              },
+              "compatibilityReport": {
+                "skippedProxies": [
+                  {"name": "Bad-SSR", "protocol": "ssr", "reason": "ssr unsupported"}
+                ],
+                "prunedRuleProviders": [
+                  {"name": "cn_mrs", "providerType": "http", "format": "mrs", "reason": "mrs unsupported"}
+                ],
+                "emptiedGroups": [
+                  {"name": "SSR-Group", "reason": "all_members_unsupported", "fallback": "REJECT", "detail": "fail-closed"}
+                ],
+                "rewrittenRules": [
+                  {"originalRule": "MATCH,SSR-Group", "originalTarget": "SSR-Group", "rewrittenTarget": "REJECT", "reason": "group emptied"}
+                ],
+                "downgradedGroups": [
+                  {"name": "Relay-G", "originalType": "relay", "mappedType": "select", "reason": "relay downgraded", "strictViolation": true}
+                ],
+                "inputRuleCount": 40,
+                "keptRuleCount": 1,
+                "filteredRuleCount": 39,
+                "synthesizedMatchFallback": true,
+                "matchOnlyFallback": true,
+                "matchOnlyFallbackTarget": "REJECT",
+                "warningSummary": "Only MATCH,REJECT remains",
+                "hasIssues": true
+              }
+            }
+        """.trimIndent()
+
+        val refreshSum = UiJsonParsers.parseRefreshSummary(fullRefreshJson, "默认订阅")
+        assertNotNull(refreshSum)
+        assertTrue(refreshSum!!.isRefresh)
+        assertEquals("香港专线", refreshSum.profileName)
+        assertEquals(1, refreshSum.skippedUnsupportedTotal)
+        assertEquals(1, refreshSum.skippedGroups.size)
+        assertEquals("ShadowsocksR", refreshSum.skippedGroups[0].protocolLabel)
+        assertEquals(1, refreshSum.newlyInsecureCount)
+        assertTrue(refreshSum.hasCompatibilityIssues)
+        assertTrue(refreshSum.compatibilityReport.matchOnlyFallback)
+        assertTrue(refreshSum.compatibilityReport.synthesizedMatchFallback)
+        assertEquals("REJECT", refreshSum.compatibilityReport.matchOnlyFallbackTarget)
+        assertEquals(39, refreshSum.compatibilityReport.filteredRuleCount)
+        assertEquals(1, refreshSum.compatibilityReport.emptiedGroups.size)
+        assertEquals(1, refreshSum.compatibilityReport.prunedRuleProviders.size)
+        assertEquals(1, refreshSum.compatibilityReport.rewrittenRules.size)
+        assertEquals(1, refreshSum.compatibilityReport.downgradedGroups.size)
+
+        // 3. Legacy JSON fallback (no compatibilityReport object; only skippedUnsupported + ruleSanitization)
+        val legacyImportJson = """
+            {
+              "ok": true,
+              "count": 2,
+              "totalNodes": 2,
+              "skippedDuplicates": 0,
+              "skippedUnsupported": [
+                {"name": "Legacy-Snell", "protocol": "snell", "reason": "unsupported"}
+              ],
+              "ruleSanitization": {
+                "inputRuleCount": 10,
+                "keptRuleCount": 1,
+                "filteredRuleCount": 9,
+                "synthesizedMatchFallback": true,
+                "matchOnlyFallback": true,
+                "matchFallbackTarget": "PROXY",
+                "warningSummary": "Legacy rule sanitization warning"
+              }
+            }
+        """.trimIndent()
+        val legacyImport = UiJsonParsers.parseImportSummary(legacyImportJson, "旧版格式")
+        assertNotNull(legacyImport)
+        assertTrue(legacyImport!!.hasCompatibilityIssues)
+        assertEquals(1, legacyImport.skippedUnsupportedTotal)
+        assertEquals(1, legacyImport.compatibilityReport.skippedProxies.size)
+        assertEquals(9, legacyImport.compatibilityReport.filteredRuleCount)
+        assertTrue(legacyImport.compatibilityReport.matchOnlyFallback)
+        assertEquals("PROXY", legacyImport.compatibilityReport.matchOnlyFallbackTarget)
+        assertEquals("Legacy rule sanitization warning", legacyImport.compatibilityReport.warningSummary)
+
+        // 4. Clean legacy integer fallback & clean zero-issue import
+        val legacyIntJson = """{"ok":true,"count":3,"totalNodes":3,"skippedUnsupported":2}"""
+        val legacyInt = UiJsonParsers.parseImportSummary(legacyIntJson, "整数兼容")
+        assertNotNull(legacyInt)
+        assertEquals(2, legacyInt!!.skippedUnsupportedTotal)
+        assertTrue(legacyInt.hasCompatibilityIssues)
+
+        val cleanImportJson = """{"ok":true,"count":5,"totalNodes":5,"skippedDuplicates":0,"skippedUnsupported":[]}"""
+        val cleanImport = UiJsonParsers.parseImportSummary(cleanImportJson, "纯净配置")
+        assertNotNull(cleanImport)
+        assertFalse(cleanImport!!.hasCompatibilityIssues)
+        assertFalse(cleanImport.compatibilityReport.hasIssues)
+    }
+
+    @Test
+    fun parseProfilesSnapshotParsesAllSevenCompatibilityCountersWithCamelAndSnakeFallback() {
+        val rawSnapshot = """
+            {
+              "ok": true,
+              "profilesSnapshot": {
+                "active_profile_id": "sub-camel",
+                "profiles": [
+                  {
+                    "id": "sub-camel",
+                    "name": "主订阅-Camel",
+                    "kind": "subscription",
+                    "subscription_url_redacted": "https://sub.example.com/api",
+                    "last_updated_ms": 1734000000000,
+                    "proxy_count": 12,
+                    "rule_count": 48,
+                    "lastSkippedCount": 3,
+                    "lastFilteredRuleCount": 7,
+                    "lastEmptiedGroupCount": 2,
+                    "lastPrunedProviderCount": 1,
+                    "lastRewrittenRuleCount": 4,
+                    "lastDowngradedGroupCount": 1,
+                    "matchOnlyFallbackTarget": "REJECT"
+                  },
+                  {
+                    "id": "sub-snake",
+                    "name": "备用订阅-Snake",
+                    "kind": "subscription",
+                    "last_updated_ms": 1734000000000,
+                    "proxy_count": 8,
+                    "rule_count": 20,
+                    "last_skipped_count": 1,
+                    "last_filtered_rule_count": 5,
+                    "last_emptied_group_count": 1,
+                    "last_pruned_provider_count": 2,
+                    "last_rewritten_rule_count": 3,
+                    "last_downgraded_group_count": 1,
+                    "match_only_fallback_target": "PROXY"
+                  },
+                  {
+                    "id": "local-clean",
+                    "name": "纯净配置",
+                    "kind": "local-yaml",
+                    "last_updated_ms": 1734000000000,
+                    "proxy_count": 4,
+                    "rule_count": 10,
+                    "lastSkippedCount": 0,
+                    "lastFilteredRuleCount": 0,
+                    "lastEmptiedGroupCount": 0,
+                    "lastPrunedProviderCount": 0,
+                    "lastRewrittenRuleCount": 0,
+                    "lastDowngradedGroupCount": 0,
+                    "matchOnlyFallbackTarget": null
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+
+        val parsed = UiJsonParsers.parseProfilesSnapshot(rawSnapshot)
+        assertNotNull(parsed)
+        val (activeId, profiles) = parsed!!
+        assertEquals("sub-camel", activeId)
+        assertEquals(3, profiles.size)
+
+        val camel = profiles[0]
+        assertEquals(3, camel.lastSkippedCount)
+        assertEquals(7, camel.lastFilteredRuleCount)
+        assertEquals(2, camel.lastEmptiedGroupCount)
+        assertEquals(1, camel.lastPrunedProviderCount)
+        assertEquals(4, camel.lastRewrittenRuleCount)
+        assertEquals(1, camel.lastDowngradedGroupCount)
+        assertEquals("REJECT", camel.matchOnlyFallbackTarget)
+        assertTrue(camel.hasCompatibilityWarnings)
+        assertTrue(camel.compatibilityWarningSummaryZh.contains("空分组 2"))
+        assertTrue(camel.compatibilityWarningSummaryZh.contains("跳过节点 3"))
+        assertTrue(camel.compatibilityWarningSummaryZh.contains("过滤规则 7"))
+        assertTrue(camel.compatibilityWarningSummaryZh.contains("重写规则 4"))
+        assertTrue(camel.compatibilityWarningSummaryZh.contains("移除规则集 1"))
+        assertTrue(camel.compatibilityWarningSummaryZh.contains("降级分组 1"))
+        assertTrue(camel.compatibilityWarningSummaryZh.contains("仅兜底 MATCH,REJECT"))
+
+        val snake = profiles[1]
+        assertEquals(1, snake.lastSkippedCount)
+        assertEquals(5, snake.lastFilteredRuleCount)
+        assertEquals(1, snake.lastEmptiedGroupCount)
+        assertEquals(2, snake.lastPrunedProviderCount)
+        assertEquals(3, snake.lastRewrittenRuleCount)
+        assertEquals(1, snake.lastDowngradedGroupCount)
+        assertEquals("PROXY", snake.matchOnlyFallbackTarget)
+        assertTrue(snake.hasCompatibilityWarnings)
+
+        val clean = profiles[2]
+        assertEquals(0, clean.lastSkippedCount)
+        assertEquals(0, clean.lastFilteredRuleCount)
+        assertEquals(0, clean.lastEmptiedGroupCount)
+        assertEquals(0, clean.lastPrunedProviderCount)
+        assertEquals(0, clean.lastRewrittenRuleCount)
+        assertEquals(0, clean.lastDowngradedGroupCount)
+        assertNull(clean.matchOnlyFallbackTarget)
+        assertFalse(clean.hasCompatibilityWarnings)
+        assertEquals("", clean.compatibilityWarningSummaryZh)
+
+        // Default AppUiState exposes HEALTHY passive networkHealthState
+        assertEquals(NetworkHealthState.HEALTHY, AppUiState().networkHealthState)
+    }
+
+    @Test
+    fun companionResyncAndPostWakeGraceDefaultsProtectForegroundUiHealthPolls() {
+        val originalClock = RustClashVpnService.elapsedRealtimeClock
+        var nowElapsedMs = 10_000_000L
+        RustClashVpnService.elapsedRealtimeClock = { nowElapsedMs }
+        try {
+            RustClashVpnService.resetNetworkHealthStateOnIdle()
+            RustClashVpnService.stateTracker.onStartRequested()
+            RustClashVpnService.stateTracker.onRunning()
+            RustClashVpnService.publishUnderlyingLinkState(activeHandle = 9163L, isValidated = true)
+            RustClashVpnService.publishUnderlyingApplyResult(true)
+
+            val healthyJson = """
+                {
+                  "running": true,
+                  "tunAlive": true,
+                  "lastNetworkHandle": 9163,
+                  "protectFailures": 0
+                }
+            """.trimIndent()
+
+            // 1. Active wake resync in service -> 3-arg ViewModel poll MUST preserve CHECKING instead of clearing it
+            RustClashVpnService.setUnderlyingResyncInProgress(true)
+            assertTrue(RustClashVpnService.isUnderlyingResyncInProgress)
+            assertEquals(
+                NetworkHealthState.CHECKING,
+                RustClashVpnService.evaluateAndPublishNetworkHealth(
+                    statusJson = healthyJson,
+                    isScreenInteractive = true,
+                    isDeviceIdleDoze = false,
+                ),
+            )
+            assertEquals(NetworkHealthState.CHECKING, RustClashVpnService.currentNetworkHealthState)
+
+            // Once resync finishes -> 3-arg ViewModel poll transitions cleanly back to HEALTHY
+            RustClashVpnService.setUnderlyingResyncInProgress(false)
+            assertFalse(RustClashVpnService.isUnderlyingResyncInProgress)
+            assertEquals(
+                NetworkHealthState.HEALTHY,
+                RustClashVpnService.evaluateAndPublishNetworkHealth(
+                    statusJson = healthyJson,
+                    isScreenInteractive = true,
+                    isDeviceIdleDoze = false,
+                ),
+            )
+
+            // 2. Immediately after waking from a 60m MagicOS screen-off window with diluted DIRECT + PROXY
+            //    failures, 3-arg ViewModel poll MUST inherit POST_WAKE_OEM_FREEZE_GRACE_MS (90s) and suppress false alarm
+            val postSleepFreezeJson = """
+                {
+                  "running": true,
+                  "tunAlive": true,
+                  "lastNetworkHandle": 9163,
+                  "protectFailures": 0,
+                  "passiveHealth": {
+                    "direct_attempts": 40,
+                    "direct_failures": 12,
+                    "consecutive_direct_failures": 4,
+                    "recent_dns_failures": 0,
+                    "proxy_attempts": 6,
+                    "proxy_failures": 5,
+                    "consecutive_proxy_failures": 4
+                  }
+                }
+            """.trimIndent()
+            RustClashVpnService.recordPostWakeScreenOffWindow(
+                wakeElapsedMs = nowElapsedMs,
+                screenOffDurationMs = 3_600_000L,
+            )
+            assertEquals(3_600_000L, RustClashVpnService.currentPostWakeScreenOffDurationMs())
+            assertEquals(
+                NetworkHealthState.HEALTHY,
+                RustClashVpnService.evaluateAndPublishNetworkHealth(
+                    statusJson = postSleepFreezeJson,
+                    isScreenInteractive = true,
+                    isDeviceIdleDoze = false,
+                ),
+            )
+
+            // 3. After the 90s post-wake grace window expires, currentPostWakeScreenOffDurationMs() returns 0L
+            //    and genuine proxy-only failures trigger DEGRADED_PROXY normally
+            nowElapsedMs += RustClashVpnService.POST_WAKE_OEM_FREEZE_GRACE_MS + 1L
+            assertEquals(0L, RustClashVpnService.currentPostWakeScreenOffDurationMs())
+            val proxyOnlyFailJson = """
+                {
+                  "running": true,
+                  "tunAlive": true,
+                  "lastNetworkHandle": 9163,
+                  "protectFailures": 0,
+                  "passiveHealth": {
+                    "direct_attempts": 20,
+                    "direct_failures": 0,
+                    "consecutive_direct_failures": 0,
+                    "proxy_attempts": 5,
+                    "proxy_failures": 4,
+                    "consecutive_proxy_failures": 4
+                  }
+                }
+            """.trimIndent()
+            assertEquals(
+                NetworkHealthState.DEGRADED_PROXY,
+                RustClashVpnService.evaluateAndPublishNetworkHealth(
+                    statusJson = proxyOnlyFailJson,
+                    isScreenInteractive = true,
+                    isDeviceIdleDoze = false,
+                ),
+            )
+
+            // 4. Reset on idle clears both mirrored flags cleanly
+            RustClashVpnService.setUnderlyingResyncInProgress(true)
+            RustClashVpnService.recordPostWakeScreenOffWindow(wakeElapsedMs = nowElapsedMs, screenOffDurationMs = 3_600_000L)
+            RustClashVpnService.resetNetworkHealthStateOnIdle()
+            assertFalse(RustClashVpnService.isUnderlyingResyncInProgress)
+            assertEquals(0L, RustClashVpnService.currentPostWakeScreenOffDurationMs())
+        } finally {
+            RustClashVpnService.elapsedRealtimeClock = originalClock
+            RustClashVpnService.stateTracker.onStopped()
+            RustClashVpnService.resetNetworkHealthStateOnIdle()
+        }
     }
 }

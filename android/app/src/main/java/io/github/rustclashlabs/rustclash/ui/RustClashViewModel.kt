@@ -168,6 +168,13 @@ class RustClashViewModel(application: Application) : AndroidViewModel(applicatio
 
     init {
         DebugLogManager.installCrashBreadcrumbHook(appContext)
+        viewModelScope.launch {
+            RustClashVpnService.networkHealthStateFlow.collect { health ->
+                _uiState.update { prev ->
+                    if (prev.networkHealthState == health) prev else prev.copy(networkHealthState = health)
+                }
+            }
+        }
         refreshAll()
     }
 
@@ -250,6 +257,13 @@ class RustClashViewModel(application: Application) : AndroidViewModel(applicatio
             ?.isIgnoringBatteryOptimizations(appContext.packageName) ?: true
     }.getOrDefault(true)
 
+    private fun queryPowerState(): Pair<Boolean, Boolean> = runCatching {
+        val pm = appContext.getSystemService(PowerManager::class.java)
+        val interactive = pm?.isInteractive ?: true
+        val doze = pm?.isDeviceIdleMode ?: false
+        interactive to doze
+    }.getOrDefault(true to false)
+
     private fun loadInitialPrefsState(): AppUiState {
         val theme = ThemePreference.fromWire(prefs.getString(RustClashVpnService.KEY_THEME_MODE, null))
         val perApp = PerAppMode.fromWire(prefs.getString(RustClashVpnService.KEY_PER_APP_MODE, null))
@@ -276,6 +290,7 @@ class RustClashViewModel(application: Application) : AndroidViewModel(applicatio
         return AppUiState(
             nativeLoaded = NativeBridge.isLoadedFast,
             vpnState = RustClashVpnService.stateTracker.state,
+            networkHealthState = RustClashVpnService.currentNetworkHealthState,
             lastError = RustClashVpnService.stateTracker.lastError,
             lockdownWarning = RustClashVpnService.lockdownWarning,
             themePreference = theme,
@@ -419,6 +434,7 @@ class RustClashViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update {
             it.copy(
                 vpnState = RustClashVpnService.stateTracker.state,
+                networkHealthState = RustClashVpnService.currentNetworkHealthState,
                 lastError = RustClashVpnService.stateTracker.lastError,
                 lockdownWarning = RustClashVpnService.lockdownWarning,
             )
@@ -502,6 +518,7 @@ class RustClashViewModel(application: Application) : AndroidViewModel(applicatio
                 it.copy(
                     nativeLoaded = false,
                     vpnState = postIoState,
+                    networkHealthState = RustClashVpnService.currentNetworkHealthState,
                     lastError = err,
                     lockdownWarning = warn,
                 )
@@ -516,6 +533,16 @@ class RustClashViewModel(application: Application) : AndroidViewModel(applicatio
             polledRawJson = polledRawJson,
         )
         val telemetry = UiJsonParsers.parseLiveTelemetry(effectiveStatusJson)
+        val healthState = if (postIoState == VpnLifecycleState.RUNNING && telemetry.running) {
+            val (interactive, doze) = queryPowerState()
+            RustClashVpnService.evaluateAndPublishNetworkHealth(
+                statusJson = effectiveStatusJson,
+                isScreenInteractive = interactive,
+                isDeviceIdleDoze = doze,
+            )
+        } else {
+            RustClashVpnService.currentNetworkHealthState
+        }
         val diagnostics = when {
             !telemetry.running -> _uiState.value.diagnostics.takeIf { it.isEmpty() } ?: emptyList()
             fetchedDiag != null -> fetchedDiag
@@ -545,6 +572,7 @@ class RustClashViewModel(application: Application) : AndroidViewModel(applicatio
             }
             prev.copy(
                 vpnState = postIoState,
+                networkHealthState = healthState,
                 lastError = err?.let(NodeImportSupport::redactSecretsForUi),
                 lockdownWarning = warn,
                 telemetry = telemetry,
@@ -742,6 +770,7 @@ class RustClashViewModel(application: Application) : AndroidViewModel(applicatio
     fun confirmPendingExternalImport(
         autoSelect: Boolean = false,
         enableSubscriptionAutoUpdate: Boolean = false,
+        strictCompat: Boolean = false,
     ) {
         val payload = _uiState.value.pendingExternalImportPayload ?: return
         val subSecs = if (enableSubscriptionAutoUpdate) {
@@ -756,6 +785,7 @@ class RustClashViewModel(application: Application) : AndroidViewModel(applicatio
             subscriptionAutoUpdateSecs = subSecs,
             fromExternalIntent = true,
             externalConfirmed = true,
+            strictCompat = strictCompat,
             onSuccess = {
                 clearModalError()
                 _uiState.update { it.copy(pendingExternalImportPayload = null) }
@@ -770,6 +800,7 @@ class RustClashViewModel(application: Application) : AndroidViewModel(applicatio
         subscriptionAutoUpdateSecs: Long? = null,
         fromExternalIntent: Boolean = false,
         externalConfirmed: Boolean = false,
+        strictCompat: Boolean = false,
         onSuccess: (() -> Unit)? = null,
     ) {
         val trimmed = rawPayload.trim()
@@ -797,7 +828,13 @@ class RustClashViewModel(application: Application) : AndroidViewModel(applicatio
                 }
                 if (gen != importGeneration) return@launch
                 val respStr = withContext(Dispatchers.IO) {
-                    NativeBridge.nativeImportUnifiedPayload(stateDir, trimmed, deduplicate, autoSelect)
+                    NativeBridge.nativeImportUnifiedWithStrictJson(
+                        stateDir,
+                        trimmed,
+                        deduplicate,
+                        autoSelect,
+                        strictCompat,
+                    )
                 }
                 if (gen != importGeneration) return@launch
                 val resp = JSONObject(respStr)
@@ -845,12 +882,23 @@ class RustClashViewModel(application: Application) : AndroidViewModel(applicatio
                 clearModalError()
                 syncSnapshotQuietly()
                 refreshProfilesQuietly()
+                val resolvedProfileName = _uiState.value.profiles
+                    .firstOrNull { it.id == importedProfId }
+                    ?.let { _uiState.value.resolveProfileDisplayName(it) }
+                    ?: _uiState.value.activeProfileName
+                val importSummary = UiJsonParsers.parseImportSummary(respStr, resolvedProfileName)
+                if (importSummary != null) {
+                    _uiState.update { it.copy(lastProfileOpSummary = importSummary) }
+                }
                 if (eff != prevOutbound || (activeProfId.isNotEmpty() && activeProfId != prevProfileId)) {
                     refreshExitIpIfConnected()
                 }
                 val notes = buildList {
                     if (skipped > 0) add("跳过重复 $skipped 个")
                     if (skippedUnsupported > 0) add("已忽略不兼容节点 $skippedUnsupported 个")
+                    if (importSummary?.hasCompatibilityIssues == true && skippedUnsupported == 0) {
+                        add("含兼容性调整")
+                    }
                 }
                 val suffixNote = if (notes.isNotEmpty()) "（${notes.joinToString("，")}）" else ""
                 val preservedCurrent = !autoSelect && eff == prevOutbound && eff != "DIRECT"
@@ -1188,7 +1236,7 @@ class RustClashViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun refreshProfileSubscription(profileId: String) {
+    fun refreshProfileSubscription(profileId: String, strictCompat: Boolean = false) {
         if (_uiState.value.refreshingProfileId != null) return
         val prevOutbound = _uiState.value.effectiveOutbound
         val fallbackName = _uiState.value.profiles
@@ -1200,7 +1248,11 @@ class RustClashViewModel(application: Application) : AndroidViewModel(applicatio
             try {
                 if (!ensureNativeLoadedOnIo()) return@launch
                 val raw = withContext(Dispatchers.IO) {
-                    NativeBridge.nativeRefreshProfileJson(stateDir, profileId)
+                    if (strictCompat) {
+                        NativeBridge.nativeRefreshProfileWithStrictJson(stateDir, profileId, true)
+                    } else {
+                        NativeBridge.nativeRefreshProfileJson(stateDir, profileId)
+                    }
                 }
                 val parsed = UiJsonParsers.parseProfilesSnapshot(raw)
                 if (parsed != null) {
@@ -1218,7 +1270,8 @@ class RustClashViewModel(application: Application) : AndroidViewModel(applicatio
                     }
                     val msg = if (summary != null) {
                         val gradePart = summary.auditGrade?.let { g -> " · 安全评级 $g" } ?: ""
-                        "订阅更新完成：共 ${summary.totalNodes} 节点（+${summary.diffAddedCount} / -${summary.diffRemovedCount}）$gradePart"
+                        val compatPart = if (summary.hasCompatibilityIssues) " · 含兼容性调整" else ""
+                        "订阅更新完成：共 ${summary.totalNodes} 节点（+${summary.diffAddedCount} / -${summary.diffRemovedCount}）$gradePart$compatPart"
                     } else {
                         "订阅更新完成"
                     }

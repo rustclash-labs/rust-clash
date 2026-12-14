@@ -17,12 +17,46 @@ on:
         required: false
         type: boolean
         default: false
+  push:
+    branches: [main]
+    paths:
+      - "android/**"
+      - "crates/proxy-ffi/**"
+      - "crates/proxy-core/src/inbound/tun.rs"
+      - "crates/proxy-core/src/inbound/udp_nat.rs"
+      - "crates/proxy-core/src/inbound/sniff.rs"
+      - "crates/proxy-core/src/engine.rs"
+      - "crates/proxy-core/src/dns/**"
+      - "crates/proxy-core/src/platform/keystore.rs"
+      - "crates/proxy-core/src/platform/socket_protect.rs"
+      - "crates/proxy-core/src/router/**"
+      - "crates/proxy-core/src/config/**"
+      - "crates/proxy-core/src/profile/**"
+      - "crates/proxy-core/src/tracker/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "scripts/build_android.sh"
+      - "scripts/ci_android_emulator_e2e.sh"
+      - "scripts/audit_android_e2e_logcat.py"
+      - ".github/workflows/android-emulator-e2e.yml"
   pull_request:
     branches: [main]
     paths:
       - "android/**"
       - "crates/proxy-ffi/**"
+      - "crates/proxy-core/src/inbound/tun.rs"
+      - "crates/proxy-core/src/inbound/udp_nat.rs"
+      - "crates/proxy-core/src/inbound/sniff.rs"
+      - "crates/proxy-core/src/engine.rs"
+      - "crates/proxy-core/src/dns/**"
       - "crates/proxy-core/src/platform/keystore.rs"
+      - "crates/proxy-core/src/platform/socket_protect.rs"
+      - "crates/proxy-core/src/router/**"
+      - "crates/proxy-core/src/config/**"
+      - "crates/proxy-core/src/profile/**"
+      - "crates/proxy-core/src/tracker/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - "scripts/build_android.sh"
       - "scripts/ci_android_emulator_e2e.sh"
       - "scripts/audit_android_e2e_logcat.py"
@@ -32,8 +66,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: android-emulator-e2e-${{ github.ref }}
-  cancel-in-progress: true
+  group: android-emulator-e2e-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always

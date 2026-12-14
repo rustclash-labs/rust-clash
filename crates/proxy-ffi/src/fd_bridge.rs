@@ -8,6 +8,9 @@ use std::{
     },
 };
 
+#[cfg(unix)]
+use parking_lot::Mutex;
+
 pub use proxy_core::platform::socket_protect::CallbackSocketProtector;
 
 /// Event-driven, non-blocking Unix L3 packet file-descriptor bridge connecting an Android
@@ -25,6 +28,8 @@ pub struct UnixPacketFdBridge {
     stop_watch_tx: tokio::sync::watch::Sender<bool>,
     wake_wr_fd: Option<OwnedFd>,
     stopped: bool,
+    rx_alive: Arc<AtomicBool>,
+    last_rx_err: Arc<Mutex<Option<String>>>,
     rx_packets: Arc<AtomicU64>,
     tx_packets: Arc<AtomicU64>,
     rx_bytes: Arc<AtomicU64>,
@@ -105,6 +110,8 @@ impl UnixPacketFdBridge {
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let (stop_watch_tx, mut stop_watch_rx) = tokio::sync::watch::channel(false);
+        let rx_alive = Arc::new(AtomicBool::new(true));
+        let last_rx_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let rx_packets = Arc::new(AtomicU64::new(0));
         let tx_packets = Arc::new(AtomicU64::new(0));
         let rx_bytes = Arc::new(AtomicU64::new(0));
@@ -117,11 +124,27 @@ impl UnixPacketFdBridge {
         } = handle;
 
         let stop_rx = Arc::clone(&stop_flag);
+        let rx_alive_flag = Arc::clone(&rx_alive);
+        let rx_err_slot = Arc::clone(&last_rx_err);
         let rx_cnt = Arc::clone(&rx_packets);
         let rx_byte_cnt = Arc::clone(&rx_bytes);
         let rx_thread = std::thread::Builder::new()
             .name("tun-ffi-rx".into())
             .spawn(move || {
+                struct RxAliveGuard(Arc<AtomicBool>);
+                impl Drop for RxAliveGuard {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _alive_guard = RxAliveGuard(Arc::clone(&rx_alive_flag));
+                let record_rx_exit = |reason: String| {
+                    if !stop_rx.load(Ordering::Acquire) {
+                        *rx_err_slot.lock() = Some(reason);
+                    }
+                    rx_alive_flag.store(false, Ordering::Release);
+                };
+
                 let mut buf = vec![0u8; 65536];
                 while !stop_rx.load(Ordering::Acquire) {
                     let mut pfds = [
@@ -143,17 +166,38 @@ impl UnixPacketFdBridge {
                         if err.kind() == io::ErrorKind::Interrupted {
                             continue;
                         }
+                        record_rx_exit(format!("TUN rx poll failed: {err}"));
                         return;
                     }
                     if (pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                        if !stop_rx.load(Ordering::Acquire) {
+                            record_rx_exit(format!(
+                                "TUN rx wakeup pipe closed unexpectedly (revents=0x{:x})",
+                                pfds[1].revents
+                            ));
+                        }
                         return;
                     }
                     if (pfds[0].revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+                        let flag_name = match (
+                            (pfds[0].revents & libc::POLLERR) != 0,
+                            (pfds[0].revents & libc::POLLNVAL) != 0,
+                        ) {
+                            (true, true) => "POLLERR|POLLNVAL",
+                            (true, false) => "POLLERR",
+                            (false, true) => "POLLNVAL",
+                            (false, false) => "UNKNOWN",
+                        };
+                        record_rx_exit(format!(
+                            "TUN rx fd poll error ({flag_name}, revents=0x{:x})",
+                            pfds[0].revents
+                        ));
                         return;
                     }
                     if (pfds[0].revents & (libc::POLLIN | libc::POLLHUP)) == 0 {
                         continue;
                     }
+                    let saw_pollhup = (pfds[0].revents & libc::POLLHUP) != 0;
                     loop {
                         if stop_rx.load(Ordering::Acquire) {
                             break;
@@ -168,14 +212,23 @@ impl UnixPacketFdBridge {
                         };
                         if n < 0 {
                             let err = io::Error::last_os_error();
-                            if err.kind() == io::ErrorKind::WouldBlock
-                                || err.kind() == io::ErrorKind::Interrupted
-                            {
+                            if err.kind() == io::ErrorKind::Interrupted {
                                 break;
                             }
+                            if err.kind() == io::ErrorKind::WouldBlock {
+                                if saw_pollhup {
+                                    record_rx_exit("TUN rx fd hangup (POLLHUP)".to_string());
+                                    return;
+                                }
+                                break;
+                            }
+                            record_rx_exit(format!("TUN rx read failed: {err}"));
                             return;
                         }
                         if n == 0 {
+                            record_rx_exit(
+                                "TUN rx fd EOF (closed by peer or TUN revoked)".to_string(),
+                            );
                             return;
                         }
                         let len = n as usize;
@@ -188,6 +241,7 @@ impl UnixPacketFdBridge {
                                 match ingress_tx.try_send(pending) {
                                     Ok(()) => break,
                                     Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                        record_rx_exit("TUN rx ingress channel closed".to_string());
                                         return;
                                     }
                                     Err(tokio::sync::mpsc::error::TrySendError::Full(returned)) => {
@@ -264,6 +318,8 @@ impl UnixPacketFdBridge {
             stop_watch_tx,
             wake_wr_fd: Some(wake_wr_fd),
             stopped: false,
+            rx_alive,
+            last_rx_err,
             rx_packets,
             tx_packets,
             rx_bytes,
@@ -272,6 +328,17 @@ impl UnixPacketFdBridge {
             rx_thread: Some(rx_thread),
             tx_thread: Some(tx_thread),
         })
+    }
+
+    /// Returns `true` while the TUN RX reader thread is still running.
+    pub fn is_rx_alive(&self) -> bool {
+        self.rx_alive.load(Ordering::Acquire)
+    }
+
+    /// Returns the descriptive reason recorded if the TUN RX reader thread exited unexpectedly
+    /// (returns `None` while healthy or after a clean explicit `stop()`).
+    pub fn last_rx_error(&self) -> Option<String> {
+        self.last_rx_err.lock().clone()
     }
 
     pub fn rx_packets(&self) -> u64 {
@@ -453,5 +520,126 @@ mod tests {
         bridge.stop();
         drop(tx_keepalive);
         assert_eq!(bridge.tx_packets(), total_packets as u64);
+        assert!(!bridge.is_rx_alive());
+        assert!(bridge.last_rx_error().is_none());
+    }
+
+    #[test]
+    fn rx_thread_eof_sets_not_alive_and_records_descriptive_error() {
+        let mut fds = [-1i32; 2];
+        let mut rc =
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, fds.as_mut_ptr()) };
+        if rc != 0 {
+            rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
+        }
+        assert_eq!(rc, 0);
+
+        let (ingress_tx, _ingress_rx) = tokio::sync::mpsc::channel(16);
+        let (_egress_tx, egress_rx) = tokio::sync::mpsc::channel(16);
+        let vtun = proxy_core::inbound::tun::VirtualTunHandle {
+            ingress_tx,
+            egress_rx,
+        };
+
+        let mut bridge = UnixPacketFdBridge::attach_raw_fd(fds[0], vtun).expect("attach bridge");
+        let peer_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+        assert!(bridge.is_rx_alive());
+        assert!(bridge.last_rx_error().is_none());
+
+        // Closing the peer descriptor causes EOF / POLLHUP on `rx_fd`, killing `rx_thread`.
+        drop(peer_fd);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while bridge.is_rx_alive() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        assert!(
+            !bridge.is_rx_alive(),
+            "rx_thread should report not alive after peer fd closes"
+        );
+        let err = bridge
+            .last_rx_error()
+            .expect("unexpected rx_thread exit must record descriptive error");
+        assert!(
+            !err.is_empty(),
+            "last_rx_error must contain non-empty description"
+        );
+
+        // Subsequent explicit stop must preserve the recorded death reason.
+        bridge.stop();
+        assert!(!bridge.is_rx_alive());
+        assert_eq!(bridge.last_rx_error().as_deref(), Some(err.as_str()));
+    }
+
+    #[test]
+    fn rx_thread_closed_ingress_channel_records_error_and_clean_stop_records_none() {
+        // 1. Closed `ingress_tx` surfaces non-empty error once an IP packet arrives.
+        let mut fds = [-1i32; 2];
+        let mut rc =
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, fds.as_mut_ptr()) };
+        if rc != 0 {
+            rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, fds.as_mut_ptr()) };
+        }
+        assert_eq!(rc, 0);
+
+        let (ingress_tx, ingress_rx) = tokio::sync::mpsc::channel(4);
+        let (_egress_tx, egress_rx) = tokio::sync::mpsc::channel(4);
+        let vtun = proxy_core::inbound::tun::VirtualTunHandle {
+            ingress_tx,
+            egress_rx,
+        };
+        let mut bridge = UnixPacketFdBridge::attach_raw_fd(fds[0], vtun).expect("attach bridge");
+        let peer_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+        drop(ingress_rx);
+        let ipv4_pkt = [0x45u8; 20];
+        let written = unsafe {
+            libc::write(
+                peer_fd.as_raw_fd(),
+                ipv4_pkt.as_ptr().cast::<libc::c_void>(),
+                ipv4_pkt.len(),
+            )
+        };
+        assert_eq!(written, ipv4_pkt.len() as isize);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while bridge.is_rx_alive() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!bridge.is_rx_alive());
+        let err = bridge
+            .last_rx_error()
+            .expect("closed ingress channel must record error");
+        assert!(
+            err.contains("ingress"),
+            "expected ingress error description, got: {err}"
+        );
+        bridge.stop();
+        drop(peer_fd);
+
+        // 2. Clean `stop()` transitions `is_rx_alive()` to false with `last_rx_error() == None`.
+        let mut fds2 = [-1i32; 2];
+        let mut rc2 =
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, fds2.as_mut_ptr()) };
+        if rc2 != 0 {
+            rc2 =
+                unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, fds2.as_mut_ptr()) };
+        }
+        assert_eq!(rc2, 0);
+        let (ingress_tx2, _ingress_rx2) = tokio::sync::mpsc::channel(4);
+        let (_egress_tx2, egress_rx2) = tokio::sync::mpsc::channel(4);
+        let vtun2 = proxy_core::inbound::tun::VirtualTunHandle {
+            ingress_tx: ingress_tx2,
+            egress_rx: egress_rx2,
+        };
+        let mut bridge2 =
+            UnixPacketFdBridge::attach_raw_fd(fds2[0], vtun2).expect("attach bridge2");
+        let _peer_fd2 = unsafe { OwnedFd::from_raw_fd(fds2[1]) };
+        assert!(bridge2.is_rx_alive());
+        bridge2.stop();
+        assert!(!bridge2.is_rx_alive());
+        assert!(bridge2.last_rx_error().is_none());
     }
 }

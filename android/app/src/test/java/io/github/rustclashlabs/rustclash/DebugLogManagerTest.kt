@@ -2007,4 +2007,329 @@ class DebugLogManagerTest {
         assertTrue(events[0].detail.contains("validated=true"))
         assertTrue(events[0].detail.contains("ipv6=true"))
     }
+
+    @Test
+    fun dismissedHistoricalExitAndCrashBreadcrumbNeverShadowLiveSteps3To9Anomalies() {
+        val nowMs = 1_795_500_000_000L
+        val sessionStartMs = nowMs - 1_200_000L
+        val recentFgSigkill = "[${DebugLogManager.formatTimestamp(nowMs - 60_000L)}] " +
+            "reason=SIGNALED(9) importance=125 pss=60000KB rss=160000KB desc=fg-svc-kill"
+        val crashText = "[${DebugLogManager.formatTimestamp(nowMs - 120_000L)}] Thread=main\n" +
+            "java.lang.IllegalStateException: synthetic crash"
+
+        val proxyFailJson = """
+            {
+              "ok": true,
+              "vpnRunning": true,
+              "rssBytes": 73400320,
+              "outboundStats": [
+                {
+                  "outbound": "HK-VLESS-01",
+                  "protocol": "VLESS",
+                  "exitType": "PROXY",
+                  "connections": 6,
+                  "failures": 5,
+                  "handshakeSamples": 1
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val tunDropJson = """
+            {
+              "ok": true,
+              "vpnRunning": true,
+              "rssBytes": 73400320,
+              "tun": { "protectFailures": 0, "txWriteDrops": 12 }
+            }
+        """.trimIndent()
+
+        // 1. Undismissed crash breadcrumb fires Step 1 first
+        val crashAlert = DebugLogManager.evaluateSliceAnomalies(
+            trigger = "periodic",
+            capturedAtMs = nowMs,
+            sessionStartMs = sessionStartMs,
+            systemMeta = null,
+            nativeSnapshotRawJson = proxyFailJson,
+            crashBreadcrumb = crashText,
+            recentProcessExitsOverride = listOf(recentFgSigkill),
+            crashBreadcrumbModifiedAtMs = nowMs - 120_000L,
+        )
+        assertNotNull(crashAlert)
+        assertEquals("JVM_CRASH_BREADCRUMB", crashAlert!!.code)
+
+        // 2. Dismissing Step 1 (JVM_CRASH_BREADCRUMB) MUST NOT shadow Step 2 (PROCESS_EXIT_ABNORMAL)
+        val exitAlert = DebugLogManager.evaluateSliceAnomalies(
+            trigger = "periodic",
+            capturedAtMs = nowMs,
+            sessionStartMs = sessionStartMs,
+            systemMeta = null,
+            nativeSnapshotRawJson = proxyFailJson,
+            crashBreadcrumb = crashText,
+            recentProcessExitsOverride = listOf(recentFgSigkill),
+            dismissedAnomalyIds = setOf(crashAlert.id),
+            crashBreadcrumbModifiedAtMs = nowMs - 120_000L,
+        )
+        assertNotNull(exitAlert)
+        assertEquals("PROCESS_EXIT_ABNORMAL", exitAlert!!.code)
+
+        // 3. Dismissing BOTH Step 1 & Step 2 MUST surface live Step 7 (PROXY_HIGH_FAIL_RATE)
+        val liveProxyAlert = DebugLogManager.evaluateSliceAnomalies(
+            trigger = "anomaly",
+            capturedAtMs = nowMs,
+            sessionStartMs = sessionStartMs,
+            systemMeta = null,
+            nativeSnapshotRawJson = proxyFailJson,
+            crashBreadcrumb = crashText,
+            recentProcessExitsOverride = listOf(recentFgSigkill),
+            dismissedAnomalyIds = setOf(crashAlert.id, exitAlert.id),
+            crashBreadcrumbModifiedAtMs = nowMs - 120_000L,
+        )
+        assertNotNull(liveProxyAlert)
+        assertEquals("PROXY_HIGH_FAIL_RATE", liveProxyAlert!!.code)
+
+        // 4. Dismissed Step 2 MUST NOT shadow Step 6 (TUN_TX_DROP)
+        val liveTunDropAlert = DebugLogManager.evaluateSliceAnomalies(
+            trigger = "anomaly",
+            capturedAtMs = nowMs,
+            sessionStartMs = sessionStartMs,
+            systemMeta = null,
+            nativeSnapshotRawJson = tunDropJson,
+            crashBreadcrumb = null,
+            recentProcessExitsOverride = listOf(recentFgSigkill),
+            dismissedAnomalyIds = setOf(exitAlert.id),
+        )
+        assertNotNull(liveTunDropAlert)
+        assertEquals("TUN_TX_DROP", liveTunDropAlert!!.code)
+
+        // 5. Dismissed Step 2 MUST NOT shadow Step 3 (VPN_ENGINE_ERROR)
+        val vpnErrEvent = MobileTimelineEvent(
+            timestampMs = nowMs - 5_000L,
+            category = "VPN_ERROR",
+            detail = "tun fd closed unexpectedly",
+        )
+        val liveVpnErrAlert = DebugLogManager.evaluateSliceAnomalies(
+            trigger = "anomaly",
+            capturedAtMs = nowMs,
+            sessionStartMs = sessionStartMs,
+            systemMeta = null,
+            nativeSnapshotRawJson = """{"ok":true,"vpnRunning":true}""",
+            crashBreadcrumb = null,
+            windowEvents = listOf(vpnErrEvent),
+            recentProcessExitsOverride = listOf(recentFgSigkill),
+            dismissedAnomalyIds = setOf(exitAlert.id),
+        )
+        assertNotNull(liveVpnErrAlert)
+        assertEquals("VPN_ENGINE_ERROR", liveVpnErrAlert!!.code)
+
+        // 6. Expired crash breadcrumb (> 24h) is skipped automatically without needing dismissal
+        val expiredCrashFallthrough = DebugLogManager.evaluateSliceAnomalies(
+            trigger = "anomaly",
+            capturedAtMs = nowMs,
+            sessionStartMs = sessionStartMs,
+            systemMeta = null,
+            nativeSnapshotRawJson = tunDropJson,
+            crashBreadcrumb = crashText,
+            crashBreadcrumbModifiedAtMs = nowMs - (DebugLogManager.CRASH_BREADCRUMB_MAX_AGE_MS + 60_000L),
+        )
+        assertNotNull(expiredCrashFallthrough)
+        assertEquals("TUN_TX_DROP", expiredCrashFallthrough!!.code)
+    }
+
+    @Test
+    fun crashBreadcrumbEnforces24hTtlAndDeletesOnMatchingAcknowledgement() {
+        val tempDir = Files.createTempDirectory("rc-crash-ttl-test").toFile()
+        try {
+            val nowMs = 1_795_600_000_000L
+            val crashFile = File(tempDir, DebugLogManager.CRASH_BREADCRUMB_FILE)
+            val contentA = "[2026-12-14 10:00:00.000 +0800] Thread=main\njava.lang.RuntimeException: boom-A\n"
+            crashFile.writeText(contentA, Charsets.UTF_8)
+            crashFile.setLastModified(nowMs - 3_600_000L) // 1 hour old
+
+            // Fresh (< 24h) crash breadcrumb is readable
+            assertEquals(contentA, DebugLogManager.readActiveCrashBreadcrumb(tempDir, nowMs = nowMs))
+            assertTrue(crashFile.isFile)
+
+            // Deleting with a non-matching crash ID preserves a newer crash file
+            assertFalse(DebugLogManager.deleteCrashBreadcrumbFile(tempDir, acknowledgedId = "crash:[old-timestamp]"))
+            assertTrue(crashFile.isFile)
+
+            // Deleting with the matching crash ID removes last_jvm_crash.log cleanly
+            val idA = DebugLogManager.computeCrashBreadcrumbAnomalyId(contentA)
+            assertTrue(DebugLogManager.deleteCrashBreadcrumbFile(tempDir, acknowledgedId = idA))
+            assertFalse(crashFile.exists())
+
+            // Stale (> 24h) crash breadcrumb is expired and cleaned up automatically
+            crashFile.writeText(contentA, Charsets.UTF_8)
+            crashFile.setLastModified(nowMs - (DebugLogManager.CRASH_BREADCRUMB_MAX_AGE_MS + 5_000L))
+            assertNull(DebugLogManager.readActiveCrashBreadcrumb(tempDir, nowMs = nowMs))
+            assertFalse("Expired crash breadcrumb > 24h must be deleted", crashFile.exists())
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun formatSliceReportRecordsOpenFdsResyncBooleansAndFailedConnectionsTruncationNote() {
+        val fakeProcFdDir = Files.createTempDirectory("rc-fake-proc-fd").toFile()
+        try {
+            for (fd in 0 until 7) {
+                File(fakeProcFdDir, fd.toString()).writeText("", Charsets.UTF_8)
+            }
+            assertEquals(7, DebugLogManager.readOpenFdCount(fakeProcFdDir))
+            assertNull(DebugLogManager.readOpenFdCount(File(fakeProcFdDir, "does-not-exist")))
+
+            val t0 = 1_795_700_000_000L
+            val t1 = t0 + 900_000L
+            DebugLogManager.resetTimelineStateForTest()
+            DebugLogManager.onPostSleepNetworkResynced(
+                screenOffDurationMs = 240_000L,
+                networkHandle = 4096L,
+                isWifi = true,
+                isCellular = false,
+                isEthernet = false,
+                isValidated = true,
+                hasIpv6 = true,
+                resetApplied = true,
+                bindApplied = true,
+            )
+            DebugLogManager.onUnderlyingNetworkResyncFailed(
+                reason = "screen-wake",
+                networkHandle = 4096L,
+                resetApplied = true,
+                bindApplied = false,
+                attempt = 1,
+                willRetry = true,
+                error = "setUnderlyingNetworks returned false",
+            )
+            val events = DebugLogManager.snapshotTimelineEventsForTest()
+            assertEquals(2, events.size)
+            assertEquals("NET_WAKE_SYNC", events[0].category)
+            assertTrue(events[0].detail.contains("resetOk=true"))
+            assertTrue(events[0].detail.contains("bindOk=true"))
+            assertEquals("NET_RESYNC_FAIL", events[1].category)
+            assertTrue(events[1].detail.contains("reason=screen-wake"))
+            assertTrue(events[1].detail.contains("resetOk=true"))
+            assertTrue(events[1].detail.contains("bindOk=false"))
+            assertTrue(events[1].detail.contains("attempt=1"))
+            assertTrue(events[1].detail.contains("willRetry=true"))
+
+            val window = DebugLogManager.WindowTelemetryState(
+                windowStartMs = t0,
+                capturedAtMs = t1,
+                sessionStartMs = t0,
+                screenOnMs = 900_000L,
+                screenOffMs = 0L,
+                startBatteryPct = 85,
+                events = events,
+            )
+            val sysMeta = DebugLogManager.SystemMetadata(
+                deviceManufacturer = "HONOR",
+                deviceModel = "BVL-AN00",
+                androidRelease = "17",
+                sdkInt = 37,
+                primaryAbi = "arm64-v8a",
+                appVersionName = "0.5.21",
+                appVersionCode = 50,
+                battery = DebugLogManager.BatterySnapshot(84, false, 31.0),
+                isInteractive = true,
+                isPowerSaveMode = false,
+                isDeviceIdleDoze = false,
+                ignoringBatteryOptimizations = true,
+                jvmUsedBytes = 12L * 1024L * 1024L,
+                jvmMaxBytes = 384L * 1024L * 1024L,
+                nativeHeapBytes = 30L * 1024L * 1024L,
+                perAppMode = "ALL_APPS",
+                selectedPackagesCount = 0,
+                enableIpv6 = true,
+                demoMode = false,
+                recentProcessExits = emptyList(),
+                openFdCount = 148,
+            )
+
+            // Case 1: 80 failed entries from Rust cap with windowSummary reporting 116 total failures
+            val entries80 = (1..80).joinToString(",") { idx ->
+                """
+                {
+                  "host": "fail-$idx.example.com",
+                  "destinationPort": 443,
+                  "network": "tcp",
+                  "rule": "GeoSite",
+                  "rulePayload": "cn",
+                  "effectiveOutbound": "DIRECT",
+                  "effectiveProtocol": "Direct",
+                  "error": "timed out",
+                  "coalescedCount": 1,
+                  "startEpochMs": ${t0 + idx * 1000L}
+                }
+                """.trimIndent()
+            }
+            val capped80Json = """
+                {
+                  "ok": true,
+                  "vpnRunning": true,
+                  "uptimeSecs": 900,
+                  "mode": "rule",
+                  "windowSummary": {
+                    "connections": 400,
+                    "failedConnections": 116
+                  },
+                  "failedConnections": [$entries80]
+                }
+            """.trimIndent()
+
+            val report80 = DebugLogManager.formatSliceReport(
+                trigger = "periodic",
+                window = window,
+                systemMeta = sysMeta,
+                nativeSnapshotRawJson = capped80Json,
+                crashBreadcrumb = null,
+            )
+            assertTrue("Memory & Policy must include openFds", report80.contains("openFds=`148`"))
+            assertTrue(report80.contains("#### Failed Connections (80 entries, 116 total)"))
+            assertTrue(
+                "Must append explicit truncation note when capped at 80 entries",
+                report80.contains("... (truncated: showing 80 of 116 failed connections)"),
+            )
+
+            // Case 2: Raw array exceeding 80 entries (85 items) -> caps rendered output to 80 and appends truncation note
+            val entries85 = (1..85).joinToString(",") { idx ->
+                """
+                {
+                  "host": "overflow-$idx.example.com",
+                  "destinationPort": 443,
+                  "network": "tcp",
+                  "rule": "Match",
+                  "rulePayload": "",
+                  "effectiveOutbound": "HK-01",
+                  "effectiveProtocol": "VLESS",
+                  "error": "connection reset",
+                  "coalescedCount": 1,
+                  "startEpochMs": ${t0 + idx * 1000L}
+                }
+                """.trimIndent()
+            }
+            val overflowJson = """
+                {
+                  "ok": true,
+                  "vpnRunning": true,
+                  "uptimeSecs": 900,
+                  "mode": "rule",
+                  "failedConnections": [$entries85]
+                }
+            """.trimIndent()
+            val report85 = DebugLogManager.formatSliceReport(
+                trigger = "periodic",
+                window = window,
+                systemMeta = sysMeta,
+                nativeSnapshotRawJson = overflowJson,
+                crashBreadcrumb = null,
+            )
+            assertTrue(report85.contains("overflow-80.example.com:443"))
+            assertFalse("Entries past 80 must be truncated", report85.contains("overflow-81.example.com:443"))
+            assertTrue(report85.contains("... (truncated: showing 80 of 85 failed connections)"))
+        } finally {
+            fakeProcFdDir.deleteRecursively()
+        }
+    }
 }

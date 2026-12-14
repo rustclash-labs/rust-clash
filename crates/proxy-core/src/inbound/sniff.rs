@@ -806,7 +806,8 @@ const SNIFF_OVERRIDE_SUSPICIOUS_MAX_DOWNLOAD_BYTES: u64 = 8 * 1024;
 const SNIFF_OVERRIDE_HEALTHY_MIN_LIFETIME: Duration = Duration::from_secs(5);
 const SNIFF_OVERRIDE_HEALTHY_MIN_BYTES: u64 = 16 * 1024;
 const SNIFF_OVERRIDE_RAW_IP_PROBE_TTL: Duration = Duration::from_secs(30);
-const SNIFF_OVERRIDE_RAW_IP_BYPASS_TTL: Duration = Duration::from_secs(1800);
+const SNIFF_OVERRIDE_RAW_IP_BYPASS_TTL: Duration = Duration::from_secs(6 * 3600);
+const SNIFF_OVERRIDE_RAW_IP_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const SNIFF_OVERRIDE_PINNED_TTL: Duration = Duration::from_secs(300);
 
 /// Decision returned by [`SniffOverrideGuard`] for a pure-IP TLS connection eligible for
@@ -897,8 +898,9 @@ impl GuardEntry {
 ///    handshake-sized bytes (`up <= 4 KiB`, `down <= 8 KiB`) within a 15s window, transitions
 ///    to `ProbingRawIp` so the next attempt dials `raw_ip:port` via the matched `PROXY`.
 /// 3. As soon as the raw-IP connection receives response bytes (or stays open >= 2s),
-///    immediately confirms `BypassActive` (30m sliding TTL refreshed by active raw-IP traffic)
-///    so long-lived tunnels never expire `ProbingRawIp` while still open.
+///    immediately confirms `BypassActive` (6h sliding TTL periodically refreshed by active
+///    raw-IP traffic) so long-lived tunnels never expire `ProbingRawIp` or trigger reconnect
+///    storms after extended idle gaps.
 ///    If the raw IP fails to connect or yields `0` bytes quickly (a genuinely poisoned/dead IP),
 ///    immediately restores override and pins `OverridePinned` (5m TTL).
 #[derive(Default)]
@@ -1241,29 +1243,56 @@ fn log_sniff_override_feedback(
     }
 }
 
-/// One-shot handle given to the TCP read path of a `BypassToRawIp` flow so receiving the first
-/// response byte immediately promotes `ProbingRawIp` -> `BypassActive` while the connection is
-/// still open.
+/// Reusable progress handle given to the TCP read path of a `BypassToRawIp` flow so:
+/// 1. Receiving the first response byte immediately promotes `ProbingRawIp` -> `BypassActive`
+///    while the connection is still open.
+/// 2. Ongoing active reads refresh the sliding 6-hour `BypassActive` TTL at most once every
+///    `SNIFF_OVERRIDE_RAW_IP_REFRESH_INTERVAL` (5 minutes), keeping long-lived camouflage
+///    tunnels pinned without taking the guard mutex on every packet.
 pub struct RawIpProgressHandle {
     guard: Arc<SniffOverrideGuard>,
     hub: Arc<TelemetryHub>,
     tracker: RealIpTlsOverrideTracker,
+    last_notified_at: Option<Instant>,
 }
 
 impl RawIpProgressHandle {
-    pub fn confirm_download_received(self) {
-        if let Some(feedback) = self.guard.note_raw_ip_download(
+    /// Promote `ProbingRawIp` -> `BypassActive` on the first downstream read, and periodically
+    /// refresh `BypassActive` TTL at most once every `SNIFF_OVERRIDE_RAW_IP_REFRESH_INTERVAL`
+    /// (5 minutes) while the flow remains active.
+    ///
+    /// Returns `true` when the guard entry was promoted or refreshed on this call.
+    pub fn note_download_received(&mut self) -> bool {
+        self.note_download_received_at(Instant::now())
+    }
+
+    pub(crate) fn note_download_received_at(&mut self, now: Instant) -> bool {
+        if let Some(prev) = self.last_notified_at
+            && now.saturating_duration_since(prev) < SNIFF_OVERRIDE_RAW_IP_REFRESH_INTERVAL
+        {
+            return false;
+        }
+        self.last_notified_at = Some(now);
+        if let Some(feedback) = self.guard.note_raw_ip_download_at(
             self.tracker.raw_ip,
             self.tracker.port,
             &self.tracker.domain,
+            now,
         ) {
             log_sniff_override_feedback(&self.hub, &self.tracker, feedback);
         }
+        true
+    }
+
+    /// Backwards-compatible helper that promotes or refreshes the `BypassActive` entry.
+    pub fn confirm_download_received(&mut self) {
+        let _ = self.note_download_received();
     }
 }
 
-/// Thin stream wrapper that fires [`RawIpProgressHandle::confirm_download_received`] once on the
-/// first non-empty read from an established `BypassToRawIp` remote stream.
+/// Thin stream wrapper that promotes `ProbingRawIp` on the first non-empty read from an
+/// established `BypassToRawIp` remote stream and periodically refreshes its sliding TTL on
+/// ongoing long-lived traffic.
 pub struct RawIpDownloadObserver<S> {
     inner: S,
     progress: Option<RawIpProgressHandle>,
@@ -1285,9 +1314,9 @@ impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for RawIpDownloadObse
         let res = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
         if matches!(res, std::task::Poll::Ready(Ok(())))
             && buf.filled().len() > before
-            && let Some(handle) = self.progress.take()
+            && let Some(handle) = self.progress.as_mut()
         {
-            handle.confirm_download_received();
+            handle.note_download_received();
         }
         res
     }
@@ -1364,13 +1393,14 @@ impl RealIpTlsOverrideGuard {
         }
     }
 
-    /// Return a one-shot download progress handle for `BypassToRawIp` flows (returns `None` for
+    /// Return a periodic download progress handle for `BypassToRawIp` flows (returns `None` for
     /// normal `Override` flows so there is zero overhead on the common path).
     pub fn raw_ip_progress_handle(&self) -> Option<RawIpProgressHandle> {
         (self.tracker.mode == SniffOverrideMode::BypassToRawIp).then(|| RawIpProgressHandle {
             guard: Arc::clone(&self.guard),
             hub: Arc::clone(&self.hub),
             tracker: self.tracker.clone(),
+            last_notified_at: None,
         })
     }
 
@@ -2326,5 +2356,170 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn sniff_override_guard_six_hour_ttl_periodic_refresh_and_bounded_lru() {
+        assert_eq!(
+            SNIFF_OVERRIDE_RAW_IP_BYPASS_TTL,
+            Duration::from_secs(6 * 3600)
+        );
+        assert_eq!(
+            SNIFF_OVERRIDE_RAW_IP_REFRESH_INTERVAL,
+            Duration::from_secs(5 * 60)
+        );
+
+        let guard = Arc::new(SniffOverrideGuard::new());
+        let hub = Arc::new(TelemetryHub::new());
+        let ip: IpAddr = "194.221.250.50".parse().unwrap();
+        let port = 443;
+        let domain = "www.google.com";
+        let t0 = Instant::now();
+
+        // Trip into `ProbingRawIp` via 3 rapid handshake-sized closes.
+        for i in 0..3 {
+            let _ = guard.record_outcome_at(
+                ip,
+                port,
+                domain,
+                SniffOverrideOutcome {
+                    mode: SniffOverrideMode::Override,
+                    connected: true,
+                    lifetime: Duration::from_millis(180),
+                    upload_bytes: 1_600,
+                    download_bytes: 3_800,
+                    externally_cancelled: false,
+                },
+                t0 + Duration::from_millis(200 * i),
+            );
+        }
+
+        let target = TargetAddr::new_ip(ip, port);
+        let conn = hub.register_connection(
+            "TUN(smoltcp)",
+            "tcp",
+            None,
+            &target,
+            None,
+            "MATCH",
+            "",
+            vec!["PROXY".into()],
+        );
+        let tracker = RealIpTlsOverrideTracker {
+            mode: SniffOverrideMode::BypassToRawIp,
+            raw_ip: ip,
+            port,
+            domain: domain.to_string(),
+        };
+        let mut flow_guard =
+            RealIpTlsOverrideGuard::new(Arc::clone(&guard), Arc::clone(&hub), conn, tracker);
+        let mut progress = flow_guard
+            .raw_ip_progress_handle()
+            .expect("BypassToRawIp flow must produce progress handle");
+
+        // 1. First read promotes `ProbingRawIp` -> `BypassActive` (6h TTL) and logs once.
+        let t_first = t0 + Duration::from_secs(1);
+        assert!(progress.note_download_received_at(t_first));
+        assert_eq!(
+            hub.recent_logs()
+                .iter()
+                .filter(|l| l.payload.contains("bypassing SNI destination override"))
+                .count(),
+            1
+        );
+
+        // 2. Subsequent reads within < 5 minutes are throttled (no redundant mutex/TTL churn).
+        assert!(!progress.note_download_received_at(t_first + Duration::from_secs(60)));
+        assert!(!progress.note_download_received_at(t_first + Duration::from_secs(299)));
+
+        // 3. After 5h59m idle gap (without refresh), 6h TTL is still active!
+        assert_eq!(
+            guard.decide_at(
+                ip,
+                port,
+                domain,
+                false,
+                t_first + Duration::from_secs(6 * 3600 - 60)
+            ),
+            SniffOverrideMode::BypassToRawIp
+        );
+
+        // 4. Ongoing traffic at `t_first + 5h` (>= 5m since last refresh) slides TTL forward to
+        //    `t_first + 11h` without emitting duplicate confirmation logs.
+        let t_refresh = t_first + Duration::from_secs(5 * 3600);
+        assert!(progress.note_download_received_at(t_refresh));
+        assert_eq!(
+            hub.recent_logs()
+                .iter()
+                .filter(|l| l.payload.contains("bypassing SNI destination override"))
+                .count(),
+            1,
+            "periodic refresh must not emit duplicate confirmation logs"
+        );
+        // Active well beyond the original 6h expiry (at +10h59m), expires after +11h+1s.
+        assert_eq!(
+            guard.decide_at(
+                ip,
+                port,
+                domain,
+                false,
+                t_first + Duration::from_secs(10 * 3600 + 3540)
+            ),
+            SniffOverrideMode::BypassToRawIp
+        );
+
+        // 5. Bounded LRU capacity: insert MAX_SNIFF_OVERRIDE_GUARD_ENTRIES other entries before
+        //    refreshing our active tunnel again so our refreshed entry stays hot and survives LRU
+        //    while older untouched entries are evicted.
+        let oldest_other = IpAddr::V4(std::net::Ipv4Addr::new(100, 64, 0, 1));
+        for idx in 1..=(MAX_SNIFF_OVERRIDE_GUARD_ENTRIES + 16) {
+            let synth_ip = IpAddr::V4(std::net::Ipv4Addr::new(
+                100,
+                64,
+                ((idx >> 8) & 0xff) as u8,
+                (idx & 0xff) as u8,
+            ));
+            let ts = t_refresh + Duration::from_secs(idx as u64);
+            if idx == MAX_SNIFF_OVERRIDE_GUARD_ENTRIES / 2 {
+                // Keep our active tunnel's `last_seen` newer than `oldest_other`.
+                assert!(progress.note_download_received_at(
+                    t_refresh
+                        + SNIFF_OVERRIDE_RAW_IP_REFRESH_INTERVAL
+                        + Duration::from_secs(idx as u64)
+                ));
+            }
+            let _ = guard.note_raw_ip_download_at(synth_ip, 443, "lru.example.com", ts);
+        }
+        assert!(guard.entries.lock().len() <= MAX_SNIFF_OVERRIDE_GUARD_ENTRIES);
+        let t_post_lru = t_refresh
+            + SNIFF_OVERRIDE_RAW_IP_REFRESH_INTERVAL
+            + Duration::from_secs((MAX_SNIFF_OVERRIDE_GUARD_ENTRIES + 32) as u64);
+        assert_eq!(
+            guard.decide_at(ip, port, domain, false, t_post_lru),
+            SniffOverrideMode::BypassToRawIp,
+            "recently refreshed active tunnel must survive bounded LRU eviction"
+        );
+        assert_eq!(
+            guard.decide_at(oldest_other, 443, "lru.example.com", false, t_post_lru),
+            SniffOverrideMode::Override,
+            "oldest untouched entry must be evicted once LRU cap is exceeded"
+        );
+
+        // Once 6h elapses after the final refresh, entry expires cleanly.
+        let t_final_refresh = t_refresh
+            + SNIFF_OVERRIDE_RAW_IP_REFRESH_INTERVAL
+            + Duration::from_secs((MAX_SNIFF_OVERRIDE_GUARD_ENTRIES / 2) as u64);
+        assert_eq!(
+            guard.decide_at(
+                ip,
+                port,
+                domain,
+                false,
+                t_final_refresh + SNIFF_OVERRIDE_RAW_IP_BYPASS_TTL + Duration::from_secs(1)
+            ),
+            SniffOverrideMode::Override
+        );
+
+        flow_guard.disarm();
     }
 }

@@ -64,7 +64,7 @@ use crate::{
         tun::{DEFAULT_TUN_IPV6_CIDR, TunHealthSnapshot, TunLaunchSpec, preflight_system_tun},
     },
     router::Router,
-    tracker::TelemetryHub,
+    tracker::{PassiveHealthSnapshot, TelemetryHub},
 };
 
 /// Build concrete `DynOutbound` instances from `ClashConfig::proxies`.
@@ -1358,6 +1358,31 @@ fn execute_network_change_reset(router: &Router, hub: &TelemetryHub) -> NetworkC
     }
 }
 
+const AUTO_GROUP_HANDOFF_REFRESH_DEBOUNCE: Duration = Duration::from_secs(5);
+
+#[derive(Clone)]
+struct AutoGroupRefreshTrigger {
+    low_power_mode: Arc<std::sync::atomic::AtomicBool>,
+    requested: Arc<std::sync::atomic::AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl AutoGroupRefreshTrigger {
+    fn trigger(&self) -> bool {
+        if self
+            .low_power_mode
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return false;
+        }
+        self.requested
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.notify.notify_one();
+        true
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn start_tun_service(
     cfg: &ClashConfig,
     dns: &Arc<FakeIpDnsEngine>,
@@ -1365,6 +1390,7 @@ fn start_tun_service(
     router_slot: Arc<RwLock<Arc<Router>>>,
     hub: Arc<TelemetryHub>,
     preconnect_wake: Arc<tokio::sync::Notify>,
+    auto_group_refresh: AutoGroupRefreshTrigger,
     state_dir: PathBuf,
 ) -> std::result::Result<(TunService, Option<VirtualTunHandle>), std::io::Error> {
     let (tun_stop_tx, tun_stop_rx) = watch::channel(false);
@@ -1411,10 +1437,12 @@ fn start_tun_service(
         let router_for_hook = Arc::clone(&router_slot);
         let hub_for_hook = Arc::clone(&hub);
         let pc_wake_for_hook = Arc::clone(&preconnect_wake);
+        let auto_refresh_for_hook = auto_group_refresh;
         let net_change_hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             let r = Arc::clone(&router_for_hook.read());
             let _ = execute_network_change_reset(&r, &hub_for_hook);
             pc_wake_for_hook.notify_one();
+            let _ = auto_refresh_for_hook.trigger();
         });
 
         let spec = TunLaunchSpec {
@@ -1603,6 +1631,9 @@ pub struct ProxyEngine {
     demo_sandbox: Arc<RwLock<DemoSandboxState>>,
     preconnect_policy: RwLock<PreconnectPolicy>,
     preconnect_wake: Arc<tokio::sync::Notify>,
+    auto_group_refresh_notify: Arc<tokio::sync::Notify>,
+    auto_group_refresh_requested: Arc<std::sync::atomic::AtomicBool>,
+    auto_group_forced_refresh_count: Arc<std::sync::atomic::AtomicU64>,
     low_power_mode: Arc<std::sync::atomic::AtomicBool>,
     low_power_wake: Arc<tokio::sync::Notify>,
     shutting_down: std::sync::atomic::AtomicBool,
@@ -1892,6 +1923,18 @@ impl ProxyEngine {
         policy.blocked_local_ports = compute_blocked_local_ports(&cfg, dns_bound_opt);
         *mixed_policy.write() = policy.clone();
 
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let low_power_mode = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let low_power_wake = Arc::new(tokio::sync::Notify::new());
+        let auto_group_refresh_notify = Arc::new(tokio::sync::Notify::new());
+        let auto_group_refresh_requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let auto_group_forced_refresh_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let auto_group_refresh_trigger = AutoGroupRefreshTrigger {
+            low_power_mode: Arc::clone(&low_power_mode),
+            requested: Arc::clone(&auto_group_refresh_requested),
+            notify: Arc::clone(&auto_group_refresh_notify),
+        };
+
         // 3. Userspace / OS `smoltcp` TUN stack
         let mut virtual_tun_opt = None;
         let mut initial_os_tun = None;
@@ -1903,6 +1946,7 @@ impl ProxyEngine {
                 Arc::clone(&router_slot),
                 Arc::clone(&hub),
                 Arc::clone(&preconnect_wake),
+                auto_group_refresh_trigger.clone(),
                 state_dir.clone(),
             ) {
                 Ok((svc, vtun_opt)) => {
@@ -1927,9 +1971,6 @@ impl ProxyEngine {
             (None, TunRuntimeMode::Disabled)
         };
 
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let low_power_mode = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let low_power_wake = Arc::new(tokio::sync::Notify::new());
         let mut bg_tasks = Vec::new();
 
         // 4. 1Hz Telemetry sampler task (parks at true 0 Hz when in low-power mode & completely idle)
@@ -1999,6 +2040,9 @@ impl ProxyEngine {
         let lp_bg = Arc::clone(&low_power_mode);
         let lp_wake_bg = Arc::clone(&low_power_wake);
         let pc_wake_bg = Arc::clone(&preconnect_wake);
+        let auto_refresh_req_bg = Arc::clone(&auto_group_refresh_requested);
+        let auto_refresh_notify_bg = Arc::clone(&auto_group_refresh_notify);
+        let auto_refresh_count_bg = Arc::clone(&auto_group_forced_refresh_count);
         let mut bg_stop = shutdown_rx.clone();
         bg_tasks.push(tokio::spawn(async move {
             let r0 = Arc::clone(&router_bg.read());
@@ -2015,8 +2059,10 @@ impl ProxyEngine {
             let mut interval = tokio::time::interval(Duration::from_secs(15));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             interval.tick().await;
+            let mut last_forced_refresh: Option<std::time::Instant> = None;
             loop {
                 if lp_bg.load(std::sync::atomic::Ordering::SeqCst) {
+                    auto_refresh_req_bg.store(false, std::sync::atomic::Ordering::SeqCst);
                     let wake_lp = lp_wake_bg.notified();
                     tokio::pin!(wake_lp);
                     wake_lp.as_mut().enable();
@@ -2029,6 +2075,9 @@ impl ProxyEngine {
                             }
                             _ = &mut wake_lp => {}
                         }
+                        if lp_bg.load(std::sync::atomic::Ordering::SeqCst) {
+                            continue;
+                        }
                         let r = Arc::clone(&router_bg.read());
                         r.refresh_due_auto_groups(Duration::from_secs(4), false)
                             .await;
@@ -2037,24 +2086,103 @@ impl ProxyEngine {
                     }
                 }
 
-                tokio::select! {
-                    changed = bg_stop.changed() => {
-                        if changed.is_err() || *bg_stop.borrow() {
-                            break;
+                let forced_triggered = if auto_refresh_req_bg
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    true
+                } else {
+                    let wake_forced = auto_refresh_notify_bg.notified();
+                    tokio::pin!(wake_forced);
+                    wake_forced.as_mut().enable();
+                    if auto_refresh_req_bg.load(std::sync::atomic::Ordering::SeqCst) {
+                        true
+                    } else {
+                        tokio::select! {
+                            changed = bg_stop.changed() => {
+                                if changed.is_err() || *bg_stop.borrow() {
+                                    break;
+                                }
+                                continue;
+                            }
+                            _ = &mut wake_forced => {
+                                auto_refresh_req_bg.load(std::sync::atomic::Ordering::SeqCst)
+                            }
+                            _ = interval.tick() => {
+                                if lp_bg.load(std::sync::atomic::Ordering::SeqCst) {
+                                    continue;
+                                }
+                                let r = Arc::clone(&router_bg.read());
+                                let before = r.effective_primary_outbound().effective_outbound;
+                                r.refresh_due_auto_groups(Duration::from_secs(4), false).await;
+                                if r.effective_primary_outbound().effective_outbound != before {
+                                    pc_wake_bg.notify_one();
+                                }
+                                false
+                            }
                         }
                     }
-                    _ = interval.tick() => {
+                };
+
+                if !forced_triggered {
+                    continue;
+                }
+
+                // Debounce rapid network handoffs (e.g. Wi-Fi drop -> 5G settle) to at most one
+                // forced probe burst per `AUTO_GROUP_HANDOFF_REFRESH_DEBOUNCE` (5s), coalescing
+                // rapid flips into a single trailing refresh on the settled link.
+                if let Some(prev) = last_forced_refresh {
+                    let elapsed = prev.elapsed();
+                    if elapsed < AUTO_GROUP_HANDOFF_REFRESH_DEBOUNCE {
+                        let remaining = AUTO_GROUP_HANDOFF_REFRESH_DEBOUNCE - elapsed;
+                        let wake_lp = lp_wake_bg.notified();
+                        tokio::pin!(wake_lp);
+                        wake_lp.as_mut().enable();
                         if lp_bg.load(std::sync::atomic::Ordering::SeqCst) {
+                            auto_refresh_req_bg.store(false, std::sync::atomic::Ordering::SeqCst);
                             continue;
                         }
-                        let r = Arc::clone(&router_bg.read());
-                        let before = r.effective_primary_outbound().effective_outbound;
-                        r.refresh_due_auto_groups(Duration::from_secs(4), false).await;
-                        if r.effective_primary_outbound().effective_outbound != before {
-                            pc_wake_bg.notify_one();
+                        tokio::select! {
+                            changed = bg_stop.changed() => {
+                                if changed.is_err() || *bg_stop.borrow() {
+                                    break;
+                                }
+                            }
+                            _ = &mut wake_lp => {
+                                if lp_bg.load(std::sync::atomic::Ordering::SeqCst) {
+                                    auto_refresh_req_bg.store(false, std::sync::atomic::Ordering::SeqCst);
+                                    continue;
+                                }
+                            }
+                            _ = tokio::time::sleep(remaining) => {}
                         }
                     }
                 }
+
+                if lp_bg.load(std::sync::atomic::Ordering::SeqCst) {
+                    auto_refresh_req_bg.store(false, std::sync::atomic::Ordering::SeqCst);
+                    continue;
+                }
+
+                // Clear pending flag BEFORE probing so flips arriving mid-probe schedule one
+                // trailing refresh after the debounce window while prior flips stay coalesced.
+                auto_refresh_req_bg.store(false, std::sync::atomic::Ordering::SeqCst);
+                last_forced_refresh = Some(std::time::Instant::now());
+
+                let r = Arc::clone(&router_bg.read());
+                let before = r.effective_primary_outbound().effective_outbound;
+                let epoch_before = r.epoch();
+                r.refresh_due_auto_groups(Duration::from_secs(4), true).await;
+                if r.effective_primary_outbound().effective_outbound != before {
+                    pc_wake_bg.notify_one();
+                }
+                if r.epoch() != epoch_before {
+                    hub_bg.push_log(
+                        "info",
+                        "[Network] Forced URLTest / Fallback / LoadBalance latency probe after network handoff",
+                    );
+                }
+                auto_refresh_count_bg.fetch_add(1, std::sync::atomic::Ordering::Release);
+                interval.reset();
             }
         }));
 
@@ -2117,6 +2245,9 @@ impl ProxyEngine {
             ))),
             preconnect_policy: RwLock::new(preconnect_policy),
             preconnect_wake,
+            auto_group_refresh_notify,
+            auto_group_refresh_requested,
+            auto_group_forced_refresh_count,
             low_power_mode,
             low_power_wake,
             shutting_down: std::sync::atomic::AtomicBool::new(false),
@@ -2228,6 +2359,20 @@ impl ProxyEngine {
         &self.hub
     }
 
+    /// Return the lightweight rolling-window (120s) passive connection health snapshot
+    /// (`DIRECT` / `PROXY` attempts, failures, consecutive failure streaks, and last success timestamps).
+    pub fn passive_health_snapshot(&self) -> PassiveHealthSnapshot {
+        self.hub.passive_health_snapshot()
+    }
+
+    fn auto_group_refresh_trigger(&self) -> AutoGroupRefreshTrigger {
+        AutoGroupRefreshTrigger {
+            low_power_mode: Arc::clone(&self.low_power_mode),
+            requested: Arc::clone(&self.auto_group_refresh_requested),
+            notify: Arc::clone(&self.auto_group_refresh_notify),
+        }
+    }
+
     pub fn mixed_addr(&self) -> SocketAddr {
         self.state_snapshot().mixed_addr
     }
@@ -2283,11 +2428,28 @@ impl ProxyEngine {
     /// Perform full session recovery across an OS network handoff (e.g. Android Wi-Fi <-> Cellular,
     /// macOS `NEPacketTunnelProvider.wake()`, or desktop default-gateway change):
     /// synchronously resets UDP NAT tables, evicts pooled AnyTLS/TLS sockets, flushes DNS caches,
-    /// aborts in-flight TCP streams, and triggers primary outbound pre-warming on the new link.
+    /// aborts in-flight TCP streams, triggers primary outbound pre-warming on the new link, and
+    /// schedules a debounced (`>= 5s`) forced refresh of `URLTest` / `Fallback` / `LoadBalance`
+    /// groups when not in low-power mode.
     pub fn notify_network_change(&self) -> NetworkChangeReport {
         let report = execute_network_change_reset(&self.router(), &self.hub);
         self.trigger_preconnect();
+        let _ = self.trigger_auto_group_refresh();
         report
+    }
+
+    /// Wake the background auto-group probe task to force-refresh `URLTest` / `Fallback` /
+    /// `LoadBalance` groups (debounced to `>= 5s` between forced refreshes). Returns `false` and
+    /// skips probing while in low-power mode so background battery stays at `0 Hz`.
+    pub fn trigger_auto_group_refresh(&self) -> bool {
+        self.auto_group_refresh_trigger().trigger()
+    }
+
+    /// Total number of forced auto-group (`URLTest` / `Fallback` / `LoadBalance`) refreshes
+    /// completed after network handoffs.
+    pub fn auto_group_forced_refresh_count(&self) -> u64 {
+        self.auto_group_forced_refresh_count
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn preconnect_policy(&self) -> PreconnectPolicy {
@@ -3134,53 +3296,49 @@ impl ProxyEngine {
                         if !eng.is_low_power_mode() {
                             let due_ids = mgr.due_auto_update_ids();
                             for id in due_ids {
-                                match mgr.refresh_subscription_with_report(&id).await {
-                                    Ok((meta, cfg, is_active, rule_rep)) => {
-                                        let safe_name =
-                                            crate::config::uri::redact_sensitive_text(&meta.name);
-                                        let cfg_mode = cfg.mode;
+                                match crate::profile::transaction::refresh_profile_transactional(
+                                    &eng, &mgr, &id, false,
+                                )
+                                .await
+                                {
+                                    Ok(tx) => {
+                                        let safe_name = crate::config::uri::redact_sensitive_text(
+                                            &tx.profile.name,
+                                        );
+                                        let cfg_mode = tx.config.mode;
                                         eng.hub.push_log(
                                             "info",
                                             format!(
                                                 "Auto-updated subscription profile '{safe_name}' ({} nodes)",
-                                                meta.proxy_count
+                                                tx.profile.proxy_count
                                             ),
                                         );
-                                        if let Some(ref rep) = rule_rep
-                                            && let Some(warn_msg) = rep.warning_summary(cfg_mode)
+                                        if let Some(warn_msg) = tx
+                                            .compatibility_report
+                                            .warning_summary(cfg_mode)
+                                            .or_else(|| {
+                                                tx.rule_sanitization
+                                                    .as_ref()
+                                                    .and_then(|rep| rep.warning_summary(cfg_mode))
+                                            })
                                         {
                                             eng.hub.push_log(
                                                 "warn",
                                                 format!("[Profile '{safe_name}'] {warn_msg}"),
                                             );
                                         }
-                                        if is_active
-                                            && !eng.is_demo_sandbox()
-                                            && let Err(err) = eng
-                                                .activate_profile_config_with_selections(
-                                                    cfg,
-                                                    Some(&meta.selected_groups),
-                                                )
-                                                .await
-                                        {
-                                            tracing::warn!(
-                                                profile_id = %id,
-                                                profile_name = %safe_name,
-                                                error = %err,
-                                                "Failed to activate auto-updated subscription profile"
-                                            );
-                                            eng.hub.push_log(
-                                                "warn",
-                                                format!(
-                                                    "Auto-updated subscription '{safe_name}' could not be activated live: {err}"
-                                                ),
-                                            );
-                                        }
                                     }
                                     Err(err) => {
+                                        tracing::warn!(
+                                            profile_id = %id,
+                                            error = %err,
+                                            "Transactional subscription auto-update failed (kept previous working config)"
+                                        );
                                         eng.hub.push_log(
                                             "warn",
-                                            format!("Subscription auto-update failed for '{id}': {err}"),
+                                            format!(
+                                                "Subscription auto-update failed for '{id}': {err}"
+                                            ),
                                         );
                                     }
                                 }
@@ -3567,6 +3725,7 @@ impl ProxyEngine {
                 Arc::clone(&self.router_slot),
                 Arc::clone(&self.hub),
                 Arc::clone(&self.preconnect_wake),
+                self.auto_group_refresh_trigger(),
                 self.state_dir(),
             ) {
                 if self.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
@@ -4076,6 +4235,7 @@ impl ProxyEngine {
                     Arc::clone(&self.router_slot),
                     Arc::clone(&self.hub),
                     Arc::clone(&self.preconnect_wake),
+                    self.auto_group_refresh_trigger(),
                     self.state_dir(),
                 ) {
                     Ok(started) => {
@@ -5854,5 +6014,154 @@ rules:
         let _ = udp_task.await;
         let _ = tcp_task.await;
         upstream_task.abort();
+    }
+
+    #[tokio::test]
+    async fn notify_network_change_wakes_auto_group_refresh_and_skips_in_low_power_mode() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Local HTTP 204 probe target counting exact URLTest probe hits.
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind probe target");
+        let probe_addr = listener.local_addr().expect("probe addr");
+        let probe_hits = Arc::new(AtomicUsize::new(0));
+        let hits_task = Arc::clone(&probe_hits);
+        let probe_server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let hits = Arc::clone(&hits_task);
+                tokio::spawn(async move {
+                    let mut req = [0u8; 512];
+                    let _ = stream.read(&mut req).await;
+                    hits.fetch_add(1, AtomicOrdering::SeqCst);
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                });
+            }
+        });
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "rustclash-engine-handoff-refresh-{}",
+            Uuid::new_v4()
+        ));
+        let _ = std::fs::create_dir_all(&temp_dir);
+
+        let yaml = format!(
+            r#"
+mixed-port: 0
+mode: rule
+dns:
+  enable: false
+tun:
+  enable: false
+proxies: []
+proxy-groups:
+  - name: AUTO-TEST
+    type: url-test
+    url: http://{probe_addr}/generate_204
+    interval: 3600
+    tolerance: 50
+    proxies:
+      - DIRECT
+rules:
+  - MATCH,AUTO-TEST
+"#
+        );
+        let cfg = ClashConfig::from_yaml_str(&yaml).expect("parse yaml");
+        let engine = ProxyEngine::start_with_options(
+            cfg,
+            temp_dir.clone(),
+            PreconnectPolicy::Disabled,
+            None,
+            None,
+        )
+        .await
+        .expect("start engine");
+
+        // Wait for initial startup URLTest probe to finish.
+        let init_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while probe_hits.load(AtomicOrdering::SeqCst) < 1
+            && std::time::Instant::now() < init_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            probe_hits.load(AtomicOrdering::SeqCst) >= 1,
+            "initial auto-group probe must complete"
+        );
+        // Let the initial startup log finish and enter the main loop.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let hits_before_handoff = probe_hits.load(AtomicOrdering::SeqCst);
+        let epoch_before = engine.router().epoch();
+        assert_eq!(engine.auto_group_forced_refresh_count(), 0);
+
+        // 1. Network handoff while NOT in low-power mode immediately wakes and forces URLTest
+        //    re-probe even though group interval is 3600s!
+        let _report = engine.notify_network_change();
+        let handoff_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while engine.auto_group_forced_refresh_count() < 1
+            && std::time::Instant::now() < handoff_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            engine.auto_group_forced_refresh_count(),
+            1,
+            "notify_network_change must wake and run forced auto-group refresh"
+        );
+        assert!(
+            probe_hits.load(AtomicOrdering::SeqCst) > hits_before_handoff,
+            "forced auto-group refresh must actively re-probe URLTest target"
+        );
+        assert!(
+            engine.router().epoch() > epoch_before,
+            "forced auto-group refresh must bump router epoch"
+        );
+
+        // 2. Rapid duplicate handoffs within the 5s debounce window must NOT storm probes.
+        let hits_after_first = probe_hits.load(AtomicOrdering::SeqCst);
+        let _ = engine.notify_network_change();
+        let _ = engine.notify_network_change();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            engine.auto_group_forced_refresh_count(),
+            1,
+            "rapid handoffs within 5s debounce must not trigger immediate probe storm"
+        );
+        assert_eq!(
+            probe_hits.load(AtomicOrdering::SeqCst),
+            hits_after_first,
+            "no extra probes should fire during debounce window"
+        );
+
+        // 3. Low-power mode skips auto-group refresh completely (0 Hz background budget) and
+        //    cancels any pending debounced refresh.
+        engine.set_low_power_mode(true);
+        assert!(
+            !engine.trigger_auto_group_refresh(),
+            "trigger_auto_group_refresh must return false in low-power mode"
+        );
+        let _ = engine.notify_network_change();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            engine.auto_group_forced_refresh_count(),
+            1,
+            "notify_network_change in low-power mode must not trigger forced refresh"
+        );
+        assert_eq!(probe_hits.load(AtomicOrdering::SeqCst), hits_after_first);
+
+        // 4. ProxyEngine exposes passive_health_snapshot() cleanly.
+        let ph = engine.passive_health_snapshot();
+        assert_eq!(
+            ph.window_secs,
+            crate::tracker::PASSIVE_HEALTH_WINDOW_SECS as u64
+        );
+
+        engine.shutdown();
+        probe_server.abort();
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

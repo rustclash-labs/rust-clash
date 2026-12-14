@@ -3,6 +3,7 @@ import type {
   AndroidPlatformInfo,
   AutostartStatus,
   BenchmarkResponse,
+  CompatibilityReport,
   ConfigAuditReport,
   ConfigDiffSummary,
   ConfigSnapshot,
@@ -28,6 +29,7 @@ import type {
   RoutingPresetSnapshot,
   RuleExplainResponse,
   RuleItem,
+  RuleSanitizationReport,
   RunMode,
   SiteDiagnosisReport,
   SkippedProxyEntry,
@@ -641,6 +643,7 @@ export async function importProfile(
   name?: string,
   activate = true,
   autoUpdateIntervalSecs?: number | null,
+  strictCompat = false,
 ): Promise<ImportNodesResponse> {
   const cleanName = name?.trim() || undefined;
   return apiFetch<ImportNodesResponse>("/profiles/import", {
@@ -655,6 +658,7 @@ export async function importProfile(
       deduplicate: true,
       auto_select: activate,
       auto_update_interval_secs: autoUpdateIntervalSecs,
+      strict_compat: strictCompat,
     }),
   });
 }
@@ -821,6 +825,7 @@ export const clashApi = {
       autoSelect?: boolean;
       profileName?: string;
       autoUpdateIntervalSecs?: number | null;
+      strictCompat?: boolean;
     },
   ) =>
     apiFetch<ImportNodesResponse>("/profiles/import", {
@@ -835,6 +840,7 @@ export const clashApi = {
         profile_name: opts?.profileName,
         name: opts?.profileName,
         auto_update_interval_secs: opts?.autoUpdateIntervalSecs,
+        strict_compat: opts?.strictCompat ?? false,
       }),
     }),
   importProfile,
@@ -861,7 +867,9 @@ export const clashApi = {
   createProfile: (spec: CreateProfileSpec) =>
     apiFetch<{
       profile: ProfileMetadata;
+      "compatibility-report"?: CompatibilityReport | null;
       "skipped-unsupported"?: SkippedProxyEntry[];
+      "rule-sanitization"?: RuleSanitizationReport | null;
       snapshot: ProfilesSnapshot;
     }>("/profiles", {
       method: "POST",
@@ -893,14 +901,20 @@ export const clashApi = {
         body: JSON.stringify({ payload }),
       },
     ),
-  refreshProfile: (id: string) =>
+  refreshProfile: (id: string, strictCompat = false) =>
     apiFetch<{
       profile: ProfileMetadata;
+      "compatibility-report"?: CompatibilityReport | null;
+      "skipped-unsupported"?: SkippedProxyEntry[];
+      "rule-sanitization"?: RuleSanitizationReport | null;
       snapshot: ProfilesSnapshot;
       diff?: ConfigDiffSummary | null;
       audit_score?: number;
       audit_grade?: string;
-    }>(`/profiles/${encodeURIComponent(id)}/refresh`, { method: "POST" }),
+    }>(`/profiles/${encodeURIComponent(id)}/refresh`, {
+      method: "POST",
+      body: strictCompat ? JSON.stringify({ "strict-compat": true }) : undefined,
+    }),
   deleteProfile: (id: string) =>
     apiFetch<ProfilesSnapshot>(`/profiles/${encodeURIComponent(id)}`, {
       method: "DELETE",

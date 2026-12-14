@@ -881,6 +881,7 @@ fun ImportPayloadBottomSheet(
     onOpenManualForm: () -> Unit,
     onSubmitImport: (payload: String, deduplicate: Boolean, autoSelect: Boolean) -> Unit = { _, _, _ -> },
     onSubmitImportDetailed: ((payload: String, deduplicate: Boolean, autoSelect: Boolean, subscriptionAutoUpdateSecs: Long?) -> Unit)? = null,
+    onSubmitImportWithStrict: ((payload: String, deduplicate: Boolean, autoSelect: Boolean, subscriptionAutoUpdateSecs: Long?, strictCompat: Boolean) -> Unit)? = null,
 ) {
     val extColors = LocalRustClashColors.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -890,6 +891,7 @@ fun ImportPayloadBottomSheet(
     var deduplicate by remember { mutableStateOf(true) }
     var autoSelect by remember(defaultAutoSelect) { mutableStateOf(defaultAutoSelect) }
     var enableSubAutoUpdate by remember(defaultSubAutoUpdateSecs) { mutableStateOf(defaultSubAutoUpdateSecs > 0L) }
+    var strictCompat by remember { mutableStateOf(false) }
     var clipboardHint by remember { mutableStateOf<String?>(null) }
 
     val isSubscriptionUrl = remember(payloadText) {
@@ -1098,6 +1100,30 @@ fun ImportPayloadBottomSheet(
                 }
             }
 
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "严格兼容模式",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (strictCompat) extColors.amber else MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = "遇到不支持协议、规则集、空分组或降级时拒绝导入",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Switch(
+                    checked = strictCompat,
+                    enabled = !isImporting,
+                    onCheckedChange = { strictCompat = it },
+                )
+            }
+
             if (!errorMessage.isNullOrBlank()) {
                 Spacer(modifier = Modifier.height(8.dp))
                 ModalInlineErrorBanner(
@@ -1116,10 +1142,13 @@ fun ImportPayloadBottomSheet(
                     } else {
                         null
                     }
-                    if (onSubmitImportDetailed != null) {
-                        onSubmitImportDetailed(payloadText, deduplicate, autoSelect, subSecs)
-                    } else {
-                        onSubmitImport(payloadText, deduplicate, autoSelect)
+                    when {
+                        onSubmitImportWithStrict != null ->
+                            onSubmitImportWithStrict(payloadText, deduplicate, autoSelect, subSecs, strictCompat)
+                        onSubmitImportDetailed != null ->
+                            onSubmitImportDetailed(payloadText, deduplicate, autoSelect, subSecs)
+                        else ->
+                            onSubmitImport(payloadText, deduplicate, autoSelect)
                     }
                 },
                 enabled = !isImporting && payloadText.isNotBlank(),

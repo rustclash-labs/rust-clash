@@ -967,6 +967,7 @@ rules:
             yaml: None,
             auto_update_interval_secs: Some(3600),
             activate: true,
+            strict_compat: false,
         })
         .await
         .unwrap();

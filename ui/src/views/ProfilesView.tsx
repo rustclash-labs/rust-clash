@@ -14,10 +14,16 @@ import {
 } from "../components/Icons";
 import { useI18n } from "../i18n";
 import type {
+  CompatibilityReport,
   ConfigAuditReport,
   ConfigDiffSummary,
+  DowngradedGroupEntry,
+  EmptiedGroupEntry,
   ProfileMetadata,
   ProfilesSnapshot,
+  PrunedRuleProvider,
+  RewrittenRuleEntry,
+  RuleSanitizationReport,
   SkippedProxyEntry,
 } from "../types";
 import { formatBytes, formatRelativeTime } from "../utils/format";
@@ -31,6 +37,79 @@ interface ProfilesViewProps {
   onReloaded: () => Promise<void>;
 }
 
+interface CompatDetails {
+  hasAnyIssue: boolean;
+  skippedTotal: number;
+  skippedGroups: SkippedProtocolGroup[];
+  protocolsSummaryZh: string;
+  protocolsSummaryEn: string;
+  emptiedGroups: EmptiedGroupEntry[];
+  rewrittenRules: RewrittenRuleEntry[];
+  prunedProviders: PrunedRuleProvider[];
+  downgradedGroups: DowngradedGroupEntry[];
+  inputRuleCount: number;
+  keptRuleCount: number;
+  filteredRuleCount: number;
+  matchOnlyFallback: boolean;
+  matchOnlyFallbackTarget: string | null;
+}
+
+function buildCompatDetails(
+  compat?: CompatibilityReport | null,
+  fallbackSkipped?: SkippedProxyEntry[],
+  fallbackRuleRep?: RuleSanitizationReport | null,
+): CompatDetails {
+  const skippedRaw =
+    compat?.skipped_proxies && compat.skipped_proxies.length > 0
+      ? compat.skipped_proxies
+      : (fallbackSkipped ?? []);
+  const skippedSummary = summarizeSkippedUnsupported(skippedRaw);
+  const emptiedGroups = compat?.emptied_groups ?? [];
+  const rewrittenRules = compat?.rewritten_rules ?? [];
+  const prunedProviders = compat?.pruned_rule_providers ?? [];
+  const downgradedGroups = compat?.downgraded_groups ?? [];
+  const inputRuleCount =
+    compat?.input_rule_count ?? fallbackRuleRep?.input_rule_count ?? 0;
+  const keptRuleCount =
+    compat?.kept_rule_count ?? fallbackRuleRep?.kept_rule_count ?? 0;
+  const filteredRuleCount =
+    compat?.filtered_rule_count ?? fallbackRuleRep?.filtered_rule_count ?? 0;
+  const matchOnlyFallback = Boolean(
+    compat?.match_only_fallback ?? fallbackRuleRep?.match_only_fallback ?? false,
+  );
+  const matchOnlyFallbackTarget =
+    compat?.match_only_fallback_target ??
+    fallbackRuleRep?.match_fallback_target ??
+    null;
+
+  const hasAnyIssue =
+    skippedSummary.total > 0 ||
+    emptiedGroups.length > 0 ||
+    rewrittenRules.length > 0 ||
+    prunedProviders.length > 0 ||
+    downgradedGroups.length > 0 ||
+    filteredRuleCount > 0 ||
+    matchOnlyFallback ||
+    Boolean(matchOnlyFallbackTarget);
+
+  return {
+    hasAnyIssue,
+    skippedTotal: skippedSummary.total,
+    skippedGroups: skippedSummary.groups,
+    protocolsSummaryZh: skippedSummary.protocolsSummaryZh,
+    protocolsSummaryEn: skippedSummary.protocolsSummaryEn,
+    emptiedGroups,
+    rewrittenRules,
+    prunedProviders,
+    downgradedGroups,
+    inputRuleCount,
+    keptRuleCount,
+    filteredRuleCount,
+    matchOnlyFallback,
+    matchOnlyFallbackTarget,
+  };
+}
+
 type ProfileOperationReport =
   | {
       kind: "import";
@@ -38,10 +117,7 @@ type ProfileOperationReport =
       addedNodes: number;
       totalNodes: number;
       skippedDuplicates: number;
-      skippedTotal: number;
-      skippedGroups: SkippedProtocolGroup[];
-      protocolsSummaryZh: string;
-      protocolsSummaryEn: string;
+      compat: CompatDetails;
     }
   | {
       kind: "refresh";
@@ -51,6 +127,7 @@ type ProfileOperationReport =
       auditScore?: number;
       auditGrade?: string;
       diff?: ConfigDiffSummary | null;
+      compat: CompatDetails;
     };
 
 const INTERVAL_OPTIONS: Array<{
@@ -82,6 +159,7 @@ export const ProfilesView: React.FC<ProfilesViewProps> = ({
   const [profileName, setProfileName] = useState("");
   const [importInput, setImportInput] = useState("");
   const [autoIntervalSecs, setAutoIntervalSecs] = useState<number>(86400);
+  const [strictCompat, setStrictCompat] = useState<boolean>(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [toast, setToast] = useState<{ ok: boolean; text: string } | null>(null);
   const [opReport, setOpReport] = useState<ProfileOperationReport | null>(null);
@@ -146,6 +224,7 @@ export const ProfilesView: React.FC<ProfilesViewProps> = ({
         requestedName || undefined,
         shouldAutoSelect,
         intervalArg,
+        strictCompat,
       );
       setProfileName("");
       setImportInput("");
@@ -156,9 +235,11 @@ export const ProfilesView: React.FC<ProfilesViewProps> = ({
         : (res.count ?? 0);
       const totalNodes = res["total-nodes"] ?? res.count ?? addedNodes;
       const skippedDuplicates = res["skipped-duplicates"] ?? 0;
-      const rawUnsupported: SkippedProxyEntry[] =
-        res["skipped-unsupported"] ?? [];
-      const skippedSummary = summarizeSkippedUnsupported(rawUnsupported);
+      const compat = buildCompatDetails(
+        res["compatibility-report"],
+        res["skipped-unsupported"],
+        res["rule-sanitization"],
+      );
 
       setShowSkippedDetail(false);
       setOpReport({
@@ -169,10 +250,7 @@ export const ProfilesView: React.FC<ProfilesViewProps> = ({
         addedNodes,
         totalNodes,
         skippedDuplicates,
-        skippedTotal: skippedSummary.total,
-        skippedGroups: skippedSummary.groups,
-        protocolsSummaryZh: skippedSummary.protocolsSummaryZh,
-        protocolsSummaryEn: skippedSummary.protocolsSummaryEn,
+        compat,
       });
     } catch (err) {
       setToast({
@@ -256,9 +334,15 @@ export const ProfilesView: React.FC<ProfilesViewProps> = ({
     setBusyId(`refresh:${p.id}`);
     setToast(null);
     try {
-      const res = await clashApi.refreshProfile(p.id);
+      const res = await clashApi.refreshProfile(p.id, strictCompat);
       await onReloaded();
       const manualCount = res.profile.manual_proxy_count ?? 0;
+      const compat = buildCompatDetails(
+        res["compatibility-report"],
+        res["skipped-unsupported"],
+        res["rule-sanitization"],
+      );
+      setShowSkippedDetail(false);
       setOpReport({
         kind: "refresh",
         profileName: res.profile.name,
@@ -267,6 +351,7 @@ export const ProfilesView: React.FC<ProfilesViewProps> = ({
         auditScore: res.audit_score,
         auditGrade: res.audit_grade,
         diff: res.diff ?? null,
+        compat,
       });
     } catch (err) {
       setToast({
@@ -459,12 +544,14 @@ export const ProfilesView: React.FC<ProfilesViewProps> = ({
       )}
 
       {/* Structured Import / Refresh Result Report Card */}
-      {opReport && opReport.kind === "import" && (
+      {opReport && (
         <section
           className="bento-card"
           style={{
             borderColor:
-              opReport.skippedTotal > 0
+              opReport.compat.hasAnyIssue ||
+              (opReport.kind === "refresh" &&
+                (opReport.diff?.newly_insecure_nodes.length ?? 0) > 0)
                 ? "var(--accent-amber)"
                 : "var(--accent-emerald)",
             display: "flex",
@@ -483,20 +570,45 @@ export const ProfilesView: React.FC<ProfilesViewProps> = ({
           >
             <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
               <strong style={{ fontSize: 15 }}>
-                {tr("订阅导入结果报告", "Subscription Import Report")}
+                {opReport.kind === "import"
+                  ? tr("订阅导入结果报告", "Subscription Import Report")
+                  : tr(
+                      `订阅更新完成：${opReport.profileName}`,
+                      `Subscription Refreshed: ${opReport.profileName}`,
+                    )}
               </strong>
               <span
                 className={`badge ${
-                  opReport.skippedTotal > 0 ? "badge-amber" : "badge-emerald"
+                  opReport.compat.hasAnyIssue ? "badge-amber" : "badge-emerald"
                 }`}
               >
-                {opReport.skippedTotal > 0
-                  ? tr("部分成功", "Partial Success")
-                  : tr("全部成功", "Imported")}
+                {opReport.compat.hasAnyIssue
+                  ? tr("含兼容性调整", "Sanitized / Partial")
+                  : opReport.kind === "import"
+                    ? tr("全部兼容", "Fully Compatible")
+                    : tr("已同步", "Synced")}
               </span>
-              <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                {opReport.profileName}
-              </span>
+              {opReport.kind === "import" && (
+                <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                  {opReport.profileName}
+                </span>
+              )}
+              {opReport.kind === "refresh" && opReport.auditGrade && (
+                <span className="badge badge-emerald tabular">
+                  {tr("安全评级 ", "Audit ")}
+                  {opReport.auditGrade}
+                  {opReport.auditScore != null ? ` (${opReport.auditScore}/100)` : ""}
+                </span>
+              )}
+              {opReport.kind === "refresh" && opReport.manualCount > 0 && (
+                <span className="badge badge-sky tabular">
+                  🛡{" "}
+                  {tr(
+                    `已保留 ${opReport.manualCount} 个手动节点`,
+                    `${opReport.manualCount} manual kept`,
+                  )}
+                </span>
+              )}
             </div>
 
             <button
@@ -509,69 +621,205 @@ export const ProfilesView: React.FC<ProfilesViewProps> = ({
             </button>
           </div>
 
-          <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))",
-              gap: 10,
-            }}
-          >
-            <div className="sub-pill-box">
-              <div
-                className="tabular"
-                style={{
-                  fontSize: 22,
-                  fontWeight: 750,
-                  color: "var(--accent-emerald)",
-                }}
-              >
-                {opReport.addedNodes}
-              </div>
-              <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-                {tr("成功导入可用节点", "Compatible Nodes Imported")}
-              </div>
-            </div>
-
-            <div className="sub-pill-box">
-              <div className="tabular" style={{ fontSize: 22, fontWeight: 750 }}>
-                {opReport.skippedDuplicates}
-              </div>
-              <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-                {tr("重复节点自动跳过", "Duplicates Skipped")}
-              </div>
-            </div>
-
-            <div className="sub-pill-box">
-              <div
-                className="tabular"
-                style={{
-                  fontSize: 22,
-                  fontWeight: 750,
-                  color:
-                    opReport.skippedTotal > 0
-                      ? "var(--accent-amber)"
-                      : "var(--text-primary)",
-                }}
-              >
-                {opReport.skippedTotal}
-              </div>
-              <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-                {tr("暂不支持已忽略", "Unsupported Skipped")}
-              </div>
-            </div>
-          </div>
-
-          {opReport.skippedTotal > 0 && (
+          {opReport.kind === "import" && (
             <div
-              className="sub-pill-box"
-              style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 12.5 }}
+              style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))",
+                gap: 10,
+              }}
             >
-              <div>
-                {tr(
-                  `不兼容节点主要使用 ${opReport.protocolsSummaryZh} 等暂未支持的协议或传输参数。当前配置已启用全部 ${opReport.totalNodes} 个可用兼容节点，现有手动节点已安全保留。`,
-                  `Skipped nodes primarily use ${opReport.protocolsSummaryEn}. All ${opReport.totalNodes} compatible node(s) are active and existing manual nodes remain intact.`,
+              <div className="sub-pill-box">
+                <div
+                  className="tabular"
+                  style={{
+                    fontSize: 22,
+                    fontWeight: 750,
+                    color: "var(--accent-emerald)",
+                  }}
+                >
+                  {opReport.addedNodes}
+                </div>
+                <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                  {tr("成功导入可用节点", "Compatible Nodes Imported")}
+                </div>
+              </div>
+
+              <div className="sub-pill-box">
+                <div className="tabular" style={{ fontSize: 22, fontWeight: 750 }}>
+                  {opReport.skippedDuplicates}
+                </div>
+                <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                  {tr("重复节点自动跳过", "Duplicates Skipped")}
+                </div>
+              </div>
+
+              <div className="sub-pill-box">
+                <div
+                  className="tabular"
+                  style={{
+                    fontSize: 22,
+                    fontWeight: 750,
+                    color:
+                      opReport.compat.skippedTotal > 0
+                        ? "var(--accent-amber)"
+                        : "var(--text-primary)",
+                  }}
+                >
+                  {opReport.compat.skippedTotal}
+                </div>
+                <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                  {tr("暂不支持已忽略", "Unsupported Skipped")}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {opReport.kind === "refresh" &&
+            (opReport.diff ? (
+              <div
+                className="sub-pill-box"
+                style={{
+                  fontSize: 12.5,
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 4,
+                }}
+              >
+                <div className="tabular">
+                  {tr(
+                    `当前共 ${opReport.proxyCount} 个可用节点 · 新增 +${opReport.diff.added_proxies.length} · 移除 -${opReport.diff.removed_proxies.length} · 参数变更 ${opReport.diff.changed_proxies.length} · 规则数 ${opReport.diff.rules_prev_count} → ${opReport.diff.rules_next_count}`,
+                    `Total ${opReport.proxyCount} nodes · +${opReport.diff.added_proxies.length} added · -${opReport.diff.removed_proxies.length} removed · ${opReport.diff.changed_proxies.length} changed · Rules ${opReport.diff.rules_prev_count} → ${opReport.diff.rules_next_count}`,
+                  )}
+                </div>
+                {opReport.diff.removed_proxies.length > 0 && (
+                  <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                    {tr("本次下线节点：", "Removed nodes: ")}
+                    {opReport.diff.removed_proxies.slice(0, 5).join("、")}
+                    {opReport.diff.removed_proxies.length > 5 ? "…" : ""}
+                  </div>
+                )}
+                {opReport.diff.newly_insecure_nodes.length > 0 && (
+                  <div
+                    style={{
+                      fontSize: 12,
+                      color: "var(--accent-amber)",
+                      fontWeight: 600,
+                    }}
+                  >
+                    ⚠{" "}
+                    {tr(
+                      `发现 ${opReport.diff.newly_insecure_nodes.length} 个开启跳过证书校验 (skip-cert-verify) 的风险节点：${opReport.diff.newly_insecure_nodes.slice(0, 3).join("、")}`,
+                      `${opReport.diff.newly_insecure_nodes.length} node(s) enable skip-cert-verify: ${opReport.diff.newly_insecure_nodes.slice(0, 3).join(", ")}`,
+                    )}
+                  </div>
                 )}
               </div>
+            ) : (
+              <div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+                {tr(
+                  `订阅已同步最新内容，当前共 ${opReport.proxyCount} 个可用节点。`,
+                  `Subscription synced — ${opReport.proxyCount} active nodes available.`,
+                )}
+              </div>
+            ))}
+
+          {/* Full Compatibility Breakdown (Import & Refresh) */}
+          {opReport.compat.hasAnyIssue && (
+            <div
+              className="sub-pill-box"
+              style={{
+                display: "flex",
+                flexDirection: "column",
+                gap: 8,
+                fontSize: 12.5,
+                borderColor: "rgba(245, 158, 11, 0.35)",
+              }}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 6,
+                  flexWrap: "wrap",
+                }}
+              >
+                <strong style={{ color: "var(--accent-amber)" }}>
+                  ⚠ {tr("兼容性处理明细", "Compatibility Breakdown")}
+                </strong>
+                {opReport.compat.skippedTotal > 0 && (
+                  <span className="badge badge-amber tabular">
+                    {tr(
+                      `跳过节点 ${opReport.compat.skippedTotal}`,
+                      `Skipped Proxies ${opReport.compat.skippedTotal}`,
+                    )}
+                  </span>
+                )}
+                {opReport.compat.emptiedGroups.length > 0 && (
+                  <span className="badge badge-amber tabular">
+                    {tr(
+                      `空分组 fail-closed ${opReport.compat.emptiedGroups.length}`,
+                      `Emptied Groups ${opReport.compat.emptiedGroups.length}`,
+                    )}
+                  </span>
+                )}
+                {opReport.compat.rewrittenRules.length > 0 && (
+                  <span className="badge badge-amber tabular">
+                    {tr(
+                      `重写规则 ${opReport.compat.rewrittenRules.length}`,
+                      `Rewritten Rules ${opReport.compat.rewrittenRules.length}`,
+                    )}
+                  </span>
+                )}
+                {opReport.compat.filteredRuleCount > 0 && (
+                  <span className="badge badge-amber tabular">
+                    {tr(
+                      `过滤规则 ${opReport.compat.filteredRuleCount}`,
+                      `Filtered Rules ${opReport.compat.filteredRuleCount}`,
+                    )}
+                  </span>
+                )}
+                {opReport.compat.prunedProviders.length > 0 && (
+                  <span className="badge badge-amber tabular">
+                    {tr(
+                      `移除规则集 ${opReport.compat.prunedProviders.length}`,
+                      `Pruned Providers ${opReport.compat.prunedProviders.length}`,
+                    )}
+                  </span>
+                )}
+                {opReport.compat.downgradedGroups.length > 0 && (
+                  <span className="badge badge-amber tabular">
+                    {tr(
+                      `降级分组 ${opReport.compat.downgradedGroups.length}`,
+                      `Downgraded Groups ${opReport.compat.downgradedGroups.length}`,
+                    )}
+                  </span>
+                )}
+              </div>
+
+              {opReport.compat.skippedTotal > 0 && (
+                <div>
+                  {tr(
+                    `不兼容节点主要使用 ${opReport.compat.protocolsSummaryZh} 等暂未支持的协议或传输参数，其余可用节点与手动节点已安全保留。`,
+                    `Skipped nodes primarily use ${opReport.compat.protocolsSummaryEn}. All compatible and manual nodes remain intact.`,
+                  )}
+                </div>
+              )}
+
+              {opReport.compat.matchOnlyFallbackTarget && (
+                <div style={{ color: "var(--accent-amber)", fontWeight: 550 }}>
+                  {opReport.compat.matchOnlyFallback
+                    ? tr(
+                        `⚠ 当前规则仅剩兜底规则 MATCH,${opReport.compat.matchOnlyFallbackTarget}（未包含分流规则），所有流量将经由「${opReport.compat.matchOnlyFallbackTarget}」转发。`,
+                        `⚠ Only fallback rule MATCH,${opReport.compat.matchOnlyFallbackTarget} remains — all traffic routes via '${opReport.compat.matchOnlyFallbackTarget}' without split-tunneling.`,
+                      )
+                    : tr(
+                        `⚠ 兜底规则 MATCH 目标已重定向至「${opReport.compat.matchOnlyFallbackTarget}」。`,
+                        `⚠ Fallback MATCH target was redirected to '${opReport.compat.matchOnlyFallbackTarget}'.`,
+                      )}
+                </div>
+              )}
+
               <div
                 style={{
                   display: "inline-flex",
@@ -591,113 +839,94 @@ export const ProfilesView: React.FC<ProfilesViewProps> = ({
                 )}
                 <span>
                   {showSkippedDetail
-                    ? tr("收起不兼容节点原因明细", "Hide skipped node details")
-                    : tr("查看不兼容节点原因明细", "View skipped node reasons")}
+                    ? tr("收起兼容性原因明细", "Hide compatibility details")
+                    : tr("查看完整兼容性明细", "View full compatibility details")}
                 </span>
               </div>
 
               {showSkippedDetail && (
-                <div style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 2 }}>
-                  {opReport.skippedGroups.map((g) => (
+                <div
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 6,
+                    marginTop: 2,
+                  }}
+                >
+                  {opReport.compat.skippedGroups.map((g) => (
                     <div
-                      key={g.protocol}
+                      key={`skip-${g.protocol}`}
                       style={{ fontSize: 12, color: "var(--text-secondary)" }}
                     >
-                      • <strong>{g.label}</strong> × {g.count}
+                      • <strong>{tr("跳过节点：", "Skipped Proxy: ")}</strong>
+                      {g.label} × {g.count}
                       {g.sampleNames.length > 0
                         ? ` (${g.sampleNames.join(", ")}${g.count > g.sampleNames.length ? "…" : ""})`
                         : ""}
                       {g.sampleReason ? ` — ${g.sampleReason}` : ""}
                     </div>
                   ))}
-                </div>
-              )}
-            </div>
-          )}
-        </section>
-      )}
 
-      {opReport && opReport.kind === "refresh" && (
-        <section
-          className="bento-card"
-          style={{
-            borderColor:
-              (opReport.diff?.newly_insecure_nodes.length ?? 0) > 0
-                ? "var(--accent-amber)"
-                : "var(--accent-emerald)",
-            display: "flex",
-            flexDirection: "column",
-            gap: 10,
-          }}
-        >
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 10,
-              flexWrap: "wrap",
-            }}
-          >
-            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-              <strong style={{ fontSize: 15 }}>
-                {tr(
-                  `订阅更新完成：${opReport.profileName}`,
-                  `Subscription Refreshed: ${opReport.profileName}`,
-                )}
-              </strong>
-              {opReport.auditGrade && (
-                <span className="badge badge-emerald tabular">
-                  {tr("安全评级 ", "Audit ")}
-                  {opReport.auditGrade}
-                  {opReport.auditScore != null ? ` (${opReport.auditScore}/100)` : ""}
-                </span>
-              )}
-              {opReport.manualCount > 0 && (
-                <span className="badge badge-sky tabular">
-                  🛡 {tr(`已保留 ${opReport.manualCount} 个手动节点`, `${opReport.manualCount} manual kept`)}
-                </span>
-              )}
-            </div>
-            <button
-              type="button"
-              className="bento-icon-action"
-              onClick={() => setOpReport(null)}
-            >
-              <CloseIcon size={15} />
-            </button>
-          </div>
+                  {opReport.compat.emptiedGroups.map((eg, i) => (
+                    <div
+                      key={`emp-${eg.name}-${i}`}
+                      style={{ fontSize: 12, color: "var(--text-secondary)" }}
+                    >
+                      • <strong>{tr("空分组保护：", "Emptied Group: ")}</strong>
+                      {eg.name} → <code>{eg.fallback}</code> ({eg.reason}) — {eg.detail}
+                    </div>
+                  ))}
 
-          {opReport.diff ? (
-            <div className="sub-pill-box" style={{ fontSize: 12.5, display: "flex", flexDirection: "column", gap: 4 }}>
-              <div className="tabular">
-                {tr(
-                  `当前共 ${opReport.proxyCount} 个可用节点 · 新增 +${opReport.diff.added_proxies.length} · 移除 -${opReport.diff.removed_proxies.length} · 参数变更 ${opReport.diff.changed_proxies.length} · 规则数 ${opReport.diff.rules_prev_count} → ${opReport.diff.rules_next_count}`,
-                  `Total ${opReport.proxyCount} nodes · +${opReport.diff.added_proxies.length} added · -${opReport.diff.removed_proxies.length} removed · ${opReport.diff.changed_proxies.length} changed · Rules ${opReport.diff.rules_prev_count} → ${opReport.diff.rules_next_count}`,
-                )}
-              </div>
-              {opReport.diff.removed_proxies.length > 0 && (
-                <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-                  {tr("本次下线节点：", "Removed nodes: ")}
-                  {opReport.diff.removed_proxies.slice(0, 5).join("、")}
-                  {opReport.diff.removed_proxies.length > 5 ? "…" : ""}
-                </div>
-              )}
-              {opReport.diff.newly_insecure_nodes.length > 0 && (
-                <div style={{ fontSize: 12, color: "var(--accent-amber)", fontWeight: 600 }}>
-                  ⚠{" "}
-                  {tr(
-                    `发现 ${opReport.diff.newly_insecure_nodes.length} 个开启跳过证书校验 (skip-cert-verify) 的风险节点：${opReport.diff.newly_insecure_nodes.slice(0, 3).join("、")}`,
-                    `${opReport.diff.newly_insecure_nodes.length} node(s) enable skip-cert-verify: ${opReport.diff.newly_insecure_nodes.slice(0, 3).join(", ")}`,
+                  {opReport.compat.rewrittenRules.slice(0, 12).map((rr, i) => (
+                    <div
+                      key={`rw-${i}`}
+                      style={{ fontSize: 12, color: "var(--text-secondary)" }}
+                    >
+                      • <strong>{tr("规则重写：", "Rewritten Rule: ")}</strong>
+                      <code>{rr.original_rule}</code> ({rr.original_target} →{" "}
+                      <code>{rr.rewritten_target}</code>)
+                    </div>
+                  ))}
+                  {opReport.compat.rewrittenRules.length > 12 && (
+                    <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                      …{" "}
+                      {tr(
+                        `其余 ${opReport.compat.rewrittenRules.length - 12} 条重写规则已省略`,
+                        `${opReport.compat.rewrittenRules.length - 12} more rewritten rule(s) omitted`,
+                      )}
+                    </div>
+                  )}
+
+                  {opReport.compat.prunedProviders.map((pp, i) => (
+                    <div
+                      key={`rp-${pp.name}-${i}`}
+                      style={{ fontSize: 12, color: "var(--text-secondary)" }}
+                    >
+                      • <strong>{tr("已移除规则集：", "Pruned Rule-Provider: ")}</strong>
+                      {pp.name} (type={pp.provider_type}, format={pp.format}) — {pp.reason}
+                    </div>
+                  ))}
+
+                  {opReport.compat.downgradedGroups.map((dg, i) => (
+                    <div
+                      key={`dg-${dg.name}-${i}`}
+                      style={{ fontSize: 12, color: "var(--text-secondary)" }}
+                    >
+                      • <strong>{tr("分组类型降级：", "Downgraded Group: ")}</strong>
+                      {dg.name} ({dg.original_type} → {dg.mapped_type}) — {dg.reason}
+                    </div>
+                  ))}
+
+                  {opReport.compat.filteredRuleCount > 0 && (
+                    <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                      • <strong>{tr("过滤不支持规则：", "Filtered Rules: ")}</strong>
+                      {tr(
+                        `共过滤 ${opReport.compat.filteredRuleCount} 条（保留 ${opReport.compat.keptRuleCount} / 总计 ${opReport.compat.inputRuleCount} 条）`,
+                        `${opReport.compat.filteredRuleCount} filtered (${opReport.compat.keptRuleCount} kept of ${opReport.compat.inputRuleCount})`,
+                      )}
+                    </div>
                   )}
                 </div>
-              )}
-            </div>
-          ) : (
-            <div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
-              {tr(
-                `订阅已同步最新内容，当前共 ${opReport.proxyCount} 个可用节点。`,
-                `Subscription synced — ${opReport.proxyCount} active nodes available.`,
               )}
             </div>
           )}
@@ -807,6 +1036,49 @@ export const ProfilesView: React.FC<ProfilesViewProps> = ({
           </button>
         </form>
 
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+            flexWrap: "wrap",
+          }}
+        >
+          <label
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 7,
+              fontSize: 12,
+              color: strictCompat
+                ? "var(--accent-amber)"
+                : "var(--text-secondary)",
+              cursor: "pointer",
+              userSelect: "none",
+            }}
+            title={tr(
+              "开启后若订阅包含不支持的协议/规则/mrs规则集、空分组、重写规则或 relay 分组降级，将直接拒绝导入而不自动降级",
+              "When enabled, rejects imports with unsupported protocols, pruned mrs/file rule-providers, filtered/rewritten rules, emptied groups, or relay downgrades instead of fail-closed sanitization",
+            )}
+          >
+            <input
+              type="checkbox"
+              checked={strictCompat}
+              onChange={(e) => setStrictCompat(e.target.checked)}
+            />
+            <span style={{ fontWeight: strictCompat ? 600 : 500 }}>
+              {tr("严格兼容模式", "Strict Compatibility Mode")}
+            </span>
+            <span style={{ color: "var(--text-muted)", fontSize: 11.5 }}>
+              {tr(
+                "（存在任何不兼容项或降级时拒绝导入）",
+                "(reject on any unsupported protocol, rule, provider, empty group, or relay downgrade)",
+              )}
+            </span>
+          </label>
+        </div>
+
         <div className="banner banner-ok" style={{ fontSize: 12, padding: "8px 13px" }}>
           <span>
             🛡{" "}
@@ -897,29 +1169,110 @@ export const ProfilesView: React.FC<ProfilesViewProps> = ({
                   )}
                 </div>
 
-                {/* Node counts & Manual Node Protection Badge */}
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 8,
-                    flexWrap: "wrap",
-                  }}
-                >
-                  <span
-                    className="tabular"
-                    style={{ fontSize: 12, color: "var(--text-secondary)" }}
-                  >
-                    {p.proxy_count} {tr("个节点", "nodes")} · {p.rule_count}{" "}
-                    {tr("条规则", "rules")}
-                  </span>
+                {/* Node counts, Manual Node Protection & Persistent Compatibility Warning Badge */}
+                {(() => {
+                  const skippedCnt = p.last_skipped_count ?? 0;
+                  const emptiedCnt = p.last_emptied_group_count ?? 0;
+                  const filteredCnt = p.last_filtered_rule_count ?? 0;
+                  const prunedCnt = p.last_pruned_provider_count ?? 0;
+                  const rewrittenCnt = p.last_rewritten_rule_count ?? 0;
+                  const downgradedCnt = p.last_downgraded_group_count ?? 0;
+                  const matchFallback = p.match_only_fallback_target?.trim() || null;
+                  const hasCompatWarn =
+                    skippedCnt > 0 ||
+                    emptiedCnt > 0 ||
+                    filteredCnt > 0 ||
+                    prunedCnt > 0 ||
+                    rewrittenCnt > 0 ||
+                    downgradedCnt > 0 ||
+                    Boolean(matchFallback);
+                  const warnPartsZh: string[] = [];
+                  const warnPartsEn: string[] = [];
+                  if (skippedCnt > 0) {
+                    warnPartsZh.push(`跳过 ${skippedCnt} 个不兼容节点`);
+                    warnPartsEn.push(`${skippedCnt} skipped node(s)`);
+                  }
+                  if (emptiedCnt > 0) {
+                    warnPartsZh.push(`${emptiedCnt} 个空分组已 fail-closed`);
+                    warnPartsEn.push(`${emptiedCnt} emptied group(s) fail-closed`);
+                  }
+                  if (rewrittenCnt > 0) {
+                    warnPartsZh.push(`${rewrittenCnt} 条规则目标已重写`);
+                    warnPartsEn.push(`${rewrittenCnt} rule target(s) rewritten`);
+                  }
+                  if (filteredCnt > 0) {
+                    warnPartsZh.push(`过滤 ${filteredCnt} 条不支持规则`);
+                    warnPartsEn.push(`${filteredCnt} rule(s) filtered`);
+                  }
+                  if (prunedCnt > 0) {
+                    warnPartsZh.push(`移除 ${prunedCnt} 个规则集`);
+                    warnPartsEn.push(`${prunedCnt} rule-provider(s) pruned`);
+                  }
+                  if (downgradedCnt > 0) {
+                    warnPartsZh.push(`${downgradedCnt} 个分组类型已降级`);
+                    warnPartsEn.push(`${downgradedCnt} group(s) downgraded`);
+                  }
+                  if (matchFallback) {
+                    warnPartsZh.push(`仅兜底规则 MATCH,${matchFallback}`);
+                    warnPartsEn.push(`fallback-only MATCH,${matchFallback}`);
+                  }
+                  return (
+                    <>
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 8,
+                          flexWrap: "wrap",
+                        }}
+                      >
+                        <span
+                          className="tabular"
+                          style={{ fontSize: 12, color: "var(--text-secondary)" }}
+                        >
+                          {p.proxy_count} {tr("个节点", "nodes")} · {p.rule_count}{" "}
+                          {tr("条规则", "rules")}
+                        </span>
 
-                  {manualCount > 0 && (
-                    <span className="badge badge-emerald tabular">
-                      🛡 {tr(`已保护 ${manualCount} 个手动节点`, `${manualCount} manual protected`)}
-                    </span>
-                  )}
-                </div>
+                        {manualCount > 0 && (
+                          <span className="badge badge-emerald tabular">
+                            🛡{" "}
+                            {tr(
+                              `已保护 ${manualCount} 个手动节点`,
+                              `${manualCount} manual protected`,
+                            )}
+                          </span>
+                        )}
+
+                        {hasCompatWarn && (
+                          <span
+                            className="badge badge-amber tabular"
+                            title={lang === "zh" ? warnPartsZh.join(" · ") : warnPartsEn.join(" · ")}
+                          >
+                            ⚠ {tr("兼容性提醒", "Compat Warning")}
+                          </span>
+                        )}
+                      </div>
+
+                      {hasCompatWarn && (
+                        <div
+                          className="sub-pill-box"
+                          style={{
+                            fontSize: 11.5,
+                            color: "var(--accent-amber)",
+                            borderColor: "rgba(245, 158, 11, 0.35)",
+                            lineHeight: 1.45,
+                          }}
+                        >
+                          ⚠{" "}
+                          {lang === "zh"
+                            ? warnPartsZh.join(" · ")
+                            : warnPartsEn.join(" · ")}
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
 
                 {/* Subscription Traffic Usage */}
                 {p.userinfo && (

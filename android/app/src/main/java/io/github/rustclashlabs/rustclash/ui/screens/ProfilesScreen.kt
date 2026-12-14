@@ -6,6 +6,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -31,10 +33,14 @@ import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DriveFileRenameOutline
 import androidx.compose.material.icons.rounded.EditNote
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -68,6 +74,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.rustclashlabs.rustclash.ui.model.AppUiState
+import io.github.rustclashlabs.rustclash.ui.model.CompatibilityReportUi
 import io.github.rustclashlabs.rustclash.ui.model.ProfileOpSummaryUi
 import io.github.rustclashlabs.rustclash.ui.model.ProfileUiItem
 import io.github.rustclashlabs.rustclash.ui.model.UiJsonParsers
@@ -88,6 +95,7 @@ fun ProfilesScreen(
     onOpenYamlEditor: () -> Unit,
     onImportYamlFile: () -> Unit = {},
     onExportYamlFile: () -> Unit = {},
+    onRefreshProfileStrict: ((String) -> Unit)? = null,
 ) {
     val extColors = LocalRustClashColors.current
     var pendingDeleteProfile by remember { mutableStateOf<ProfileUiItem?>(null) }
@@ -314,6 +322,7 @@ fun ProfilesScreen(
                         isRefreshing = isRefreshing,
                         onActivate = { if (!isActive) onActivateProfile(profile.id) },
                         onRefresh = { onRefreshProfile(profile.id) },
+                        onRefreshStrict = onRefreshProfileStrict?.let { cb -> { cb(profile.id) } },
                         onRename = { pendingRenameProfile = profile },
                         onConfigureAutoUpdate = { pendingAutoUpdateProfile = profile },
                         onDelete = { pendingDeleteProfile = profile },
@@ -472,6 +481,7 @@ private fun ProfileCard(
     isRefreshing: Boolean,
     onActivate: () -> Unit,
     onRefresh: () -> Unit,
+    onRefreshStrict: (() -> Unit)? = null,
     onRename: () -> Unit,
     onConfigureAutoUpdate: () -> Unit = {},
     onDelete: () -> Unit,
@@ -677,6 +687,17 @@ private fun ProfileCard(
                                     onRefresh()
                                 },
                             )
+                            if (onRefreshStrict != null) {
+                                DropdownMenuItem(
+                                    text = { Text("严格兼容更新订阅") },
+                                    leadingIcon = { Icon(Icons.Rounded.Shield, contentDescription = null) },
+                                    enabled = !isRefreshing,
+                                    onClick = {
+                                        showMenu = false
+                                        onRefreshStrict()
+                                    },
+                                )
+                            }
                             DropdownMenuItem(
                                 text = {
                                     Text("自动更新频率 (${UiJsonParsers.formatAutoUpdateInterval(profile.autoUpdateIntervalSecs)})")
@@ -716,6 +737,36 @@ private fun ProfileCard(
                     style = MaterialTheme.typography.labelSmall,
                     color = extColors.emerald,
                 )
+            }
+
+            if (profile.hasCompatibilityWarnings) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(9.dp),
+                    color = extColors.amberContainer,
+                    border = BorderStroke(0.8.dp, extColors.amber.copy(alpha = 0.42f)),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.WarningAmber,
+                            contentDescription = null,
+                            tint = extColors.onAmberContainer,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Text(
+                            text = "兼容性提醒：${profile.compatibilityWarningSummaryZh}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = extColors.onAmberContainer,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
             }
 
             if (!profile.lastError.isNullOrBlank()) {
@@ -938,7 +989,8 @@ private fun ProfileOpSummaryCard(
     onDismiss: () -> Unit,
 ) {
     val extColors = LocalRustClashColors.current
-    val hasWarn = summary.skippedUnsupportedTotal > 0 || summary.newlyInsecureCount > 0
+    val hasCompat = summary.hasCompatibilityIssues
+    val hasWarn = hasCompat || summary.newlyInsecureCount > 0
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -952,12 +1004,11 @@ private fun ProfileOpSummaryCard(
         Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    text = if (summary.isRefresh) {
-                        "订阅更新摘要 · ${summary.profileName}"
-                    } else if (summary.skippedUnsupportedTotal > 0) {
-                        "导入结果（部分兼容） · ${summary.profileName}"
-                    } else {
-                        "导入结果报告 · ${summary.profileName}"
+                    text = when {
+                        summary.isRefresh && hasCompat -> "订阅更新摘要（含兼容调整） · ${summary.profileName}"
+                        summary.isRefresh -> "订阅更新摘要 · ${summary.profileName}"
+                        hasCompat -> "导入结果（部分兼容） · ${summary.profileName}"
+                        else -> "导入结果报告 · ${summary.profileName}"
                     },
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold,
@@ -1005,18 +1056,6 @@ private fun ProfileOpSummaryCard(
                         modifier = Modifier.weight(1f),
                     )
                 }
-
-                if (summary.skippedGroups.isNotEmpty()) {
-                    Spacer(modifier = Modifier.height(8.dp))
-                    val protoBreakdown = summary.skippedGroups.joinToString(" · ") {
-                        "${it.protocolLabel} × ${it.count}"
-                    }
-                    Text(
-                        text = "不兼容节点主要使用：$protoBreakdown（当前版本暂未内置，现有可用节点已完整保留）。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = extColors.amber,
-                    )
-                }
             } else {
                 val gradeText = summary.auditGrade?.let { " · 安全评级 $it" } ?: ""
                 Text(
@@ -1042,6 +1081,266 @@ private fun ProfileOpSummaryCard(
                         style = MaterialTheme.typography.bodySmall,
                         color = extColors.amber,
                     )
+                }
+            }
+
+            if (hasCompat) {
+                Spacer(modifier = Modifier.height(8.dp))
+                CompatibilityBreakdownSection(
+                    summary = summary,
+                    compat = summary.compatibilityReport,
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun CompatibilityBreakdownSection(
+    summary: ProfileOpSummaryUi,
+    compat: CompatibilityReportUi,
+) {
+    val extColors = LocalRustClashColors.current
+    var showDetails by remember(summary) { mutableStateOf(false) }
+
+    val chips = buildList {
+        if (summary.skippedUnsupportedTotal > 0) add("跳过节点 ${summary.skippedUnsupportedTotal}")
+        if (compat.emptiedGroups.isNotEmpty()) add("空分组 REJECT ${compat.emptiedGroups.size}")
+        if (compat.rewrittenRules.isNotEmpty()) add("重写规则 ${compat.rewrittenRules.size}")
+        if (compat.filteredRuleCount > 0) add("过滤规则 ${compat.filteredRuleCount}")
+        if (compat.prunedRuleProviders.isNotEmpty()) add("移除规则集 ${compat.prunedRuleProviders.size}")
+        if (compat.downgradedGroups.isNotEmpty()) add("降级分组 ${compat.downgradedGroups.size}")
+        if (compat.matchOnlyFallback) {
+            add("仅兜底 MATCH")
+        } else if (!compat.matchOnlyFallbackTarget.isNullOrBlank()) {
+            add("兜底重定向")
+        }
+    }
+
+    val hasExpandableDetails = compat.emptiedGroups.isNotEmpty() ||
+        compat.rewrittenRules.isNotEmpty() ||
+        compat.prunedRuleProviders.isNotEmpty() ||
+        compat.downgradedGroups.isNotEmpty() ||
+        compat.skippedProxies.isNotEmpty() ||
+        !compat.warningSummary.isNullOrBlank()
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(11.dp),
+        color = extColors.cardSubtle,
+        border = BorderStroke(0.8.dp, extColors.amber.copy(alpha = 0.45f)),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.WarningAmber,
+                    contentDescription = null,
+                    tint = extColors.amber,
+                    modifier = Modifier.size(15.dp),
+                )
+                Text(
+                    text = "兼容性处理明细",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = extColors.amber,
+                )
+            }
+
+            if (chips.isNotEmpty()) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    chips.forEach { label ->
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = extColors.amberContainer,
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Medium,
+                                color = extColors.onAmberContainer,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (summary.skippedGroups.isNotEmpty()) {
+                val protoBreakdown = summary.skippedGroups.joinToString(" · ") {
+                    "${it.protocolLabel} × ${it.count}"
+                }
+                Text(
+                    text = "不兼容节点：$protoBreakdown（其余可用节点已完整保留）。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+            }
+
+            if (compat.emptiedGroups.isNotEmpty()) {
+                val groupNames = compat.emptiedGroups.take(3).joinToString("、") {
+                    "${it.name}→${it.fallback}"
+                }
+                val suffix = if (compat.emptiedGroups.size > 3) " 等 ${compat.emptiedGroups.size} 个" else ""
+                Text(
+                    text = "空分组已按 fail-closed 拦截：$groupNames$suffix。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = extColors.amber,
+                )
+            }
+
+            if (compat.filteredRuleCount > 0 || compat.rewrittenRules.isNotEmpty()) {
+                val parts = buildList {
+                    if (compat.filteredRuleCount > 0) {
+                        val ruleRatio = if (compat.inputRuleCount > 0) {
+                            "（保留 ${compat.keptRuleCount}/${compat.inputRuleCount} 条）"
+                        } else {
+                            ""
+                        }
+                        add("已过滤 ${compat.filteredRuleCount} 条不支持规则$ruleRatio")
+                    }
+                    if (compat.rewrittenRules.isNotEmpty()) {
+                        add("已重写 ${compat.rewrittenRules.size} 条失效目标规则")
+                    }
+                }
+                Text(
+                    text = parts.joinToString("，") + "。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            if (compat.prunedRuleProviders.isNotEmpty()) {
+                val providerPreview = compat.prunedRuleProviders.take(3).joinToString("、") {
+                    "${it.name}(${it.format}/${it.providerType})"
+                }
+                val suffix = if (compat.prunedRuleProviders.size > 3) " 等 ${compat.prunedRuleProviders.size} 个" else ""
+                Text(
+                    text = "已移除不支持的规则集：$providerPreview$suffix。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            if (compat.downgradedGroups.isNotEmpty()) {
+                val downgradedPreview = compat.downgradedGroups.take(3).joinToString("、") {
+                    "${it.name}(${it.originalType}→${it.mappedType})"
+                }
+                Text(
+                    text = "策略组类型降级：$downgradedPreview。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            if (!compat.matchOnlyFallbackTarget.isNullOrBlank()) {
+                val target = compat.matchOnlyFallbackTarget
+                Text(
+                    text = if (compat.matchOnlyFallback) {
+                        "当前规则仅剩兜底规则 MATCH,$target（无细分分流），所有流量将经由「$target」处理。"
+                    } else {
+                        "兜底规则 MATCH 目标已调整为「$target」。"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.Medium,
+                    color = extColors.amber,
+                )
+            }
+
+            if (hasExpandableDetails) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable { showDetails = !showDetails }
+                        .padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Icon(
+                        imageVector = if (showDetails) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        contentDescription = null,
+                        tint = extColors.emerald,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        text = if (showDetails) "收起详细原因" else "查看详细原因",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = extColors.emerald,
+                    )
+                }
+
+                if (showDetails) {
+                    Column(
+                        modifier = Modifier.padding(top = 2.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        compat.emptiedGroups.take(6).forEach { eg ->
+                            Text(
+                                text = "• 空分组 ${eg.name} → ${eg.fallback}（${eg.detail}）",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        compat.rewrittenRules.take(6).forEach { rr ->
+                            Text(
+                                text = "• 规则重写 ${rr.originalRule}：${rr.originalTarget} → ${rr.rewrittenTarget}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        if (compat.rewrittenRules.size > 6) {
+                            Text(
+                                text = "• …其余 ${compat.rewrittenRules.size - 6} 条重写规则已省略",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        compat.prunedRuleProviders.take(6).forEach { pp ->
+                            Text(
+                                text = "• 移除规则集 ${pp.name} (${pp.providerType}/${pp.format})：${pp.reason}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        compat.downgradedGroups.take(6).forEach { dg ->
+                            Text(
+                                text = "• 降级分组 ${dg.name} (${dg.originalType} → ${dg.mappedType})：${dg.reason}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        compat.skippedProxies.take(6).forEach { sp ->
+                            Text(
+                                text = "• 跳过节点 ${sp.name} [${sp.protocol}]：${sp.reason}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        if (compat.skippedProxies.size > 6) {
+                            Text(
+                                text = "• …其余 ${compat.skippedProxies.size - 6} 个跳过节点已省略",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        if (!compat.warningSummary.isNullOrBlank()) {
+                            Text(
+                                text = "• 详情摘要：${compat.warningSummary}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
                 }
             }
         }

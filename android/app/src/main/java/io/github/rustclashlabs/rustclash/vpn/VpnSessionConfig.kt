@@ -1,5 +1,6 @@
 package io.github.rustclashlabs.rustclash.vpn
 
+import org.json.JSONObject
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.util.concurrent.atomic.AtomicLong
@@ -405,6 +406,7 @@ data class NetworkTransitionDecision(
     val isWifi: Boolean,
     val hasIpv6: Boolean = true,
     val syncInitialBaselineToNative: Boolean = false,
+    val isValidated: Boolean = true,
 ) {
     companion object {
         val IGNORE = NetworkTransitionDecision(
@@ -415,6 +417,7 @@ data class NetworkTransitionDecision(
             isWifi = false,
             hasIpv6 = false,
             syncInitialBaselineToNative = false,
+            isValidated = false,
         )
     }
 }
@@ -422,7 +425,7 @@ data class NetworkTransitionDecision(
 /**
  * Deduplicates noisy Android `ConnectivityManager.NetworkCallback.onCapabilitiesChanged` RSSI/bandwidth
  * callbacks while deterministically ranking physical `NOT_VPN` networks (Ethernet > Wi-Fi > Cellular,
- * validated > unvalidated) and tracking per-link global IPv6 availability across API 26–35+.
+ * validated > unvalidated) and tracking per-link global IPv6 and validation availability across API 26–35+.
  */
 class UnderlyingNetworkTracker(
     @Volatile private var singleBestMatchingMode: Boolean = false,
@@ -466,6 +469,7 @@ class UnderlyingNetworkTracker(
     private var activeTransportMask: Int = 0
     private var activeIsWifi: Boolean = false
     private var activeHasIpv6: Boolean = true
+    private var activeIsValidated: Boolean = false
 
     @Synchronized
     fun setSingleBestMatchingMode(enabled: Boolean) {
@@ -481,6 +485,7 @@ class UnderlyingNetworkTracker(
         activeTransportMask = 0
         activeIsWifi = false
         activeHasIpv6 = true
+        activeIsValidated = false
     }
 
     @Synchronized
@@ -574,12 +579,14 @@ class UnderlyingNetworkTracker(
         if (best != null) {
             if (best.handle == activeHandle) {
                 // Lost a lower-priority or already-superseded network while active handle stays best.
+                activeIsValidated = best.isValidated
                 return currentNoOpDecision()
             }
             activeHandle = best.handle
             activeTransportMask = best.transportMask
             activeIsWifi = best.isWifi
             activeHasIpv6 = best.hasIpv6
+            activeIsValidated = best.isValidated
             return NetworkTransitionDecision(
                 updateUnderlyingNetworks = true,
                 triggerSessionRecovery = true,
@@ -588,6 +595,7 @@ class UnderlyingNetworkTracker(
                 isWifi = best.isWifi,
                 hasIpv6 = best.hasIpv6,
                 syncInitialBaselineToNative = false,
+                isValidated = best.isValidated,
             )
         }
 
@@ -598,6 +606,7 @@ class UnderlyingNetworkTracker(
         activeTransportMask = 0
         activeIsWifi = false
         activeHasIpv6 = false
+        activeIsValidated = false
         return NetworkTransitionDecision(
             updateUnderlyingNetworks = true,
             triggerSessionRecovery = true,
@@ -606,6 +615,7 @@ class UnderlyingNetworkTracker(
             isWifi = false,
             hasIpv6 = false,
             syncInitialBaselineToNative = false,
+            isValidated = false,
         )
     }
 
@@ -620,6 +630,7 @@ class UnderlyingNetworkTracker(
             activeTransportMask = bestMask
             activeIsWifi = bestWifi
             activeHasIpv6 = best.hasIpv6
+            activeIsValidated = best.isValidated
             // Initial network registration on VPN startup: bind underlying network & baseline in Rust
             // without gratuitously tearing down brand-new sockets.
             return NetworkTransitionDecision(
@@ -630,6 +641,7 @@ class UnderlyingNetworkTracker(
                 isWifi = bestWifi,
                 hasIpv6 = best.hasIpv6,
                 syncInitialBaselineToNative = true,
+                isValidated = best.isValidated,
             )
         }
 
@@ -639,6 +651,7 @@ class UnderlyingNetworkTracker(
             activeTransportMask = bestMask
             activeIsWifi = bestWifi
             activeHasIpv6 = best.hasIpv6
+            activeIsValidated = best.isValidated
             return NetworkTransitionDecision(
                 updateUnderlyingNetworks = handleChanged,
                 triggerSessionRecovery = true,
@@ -647,8 +660,11 @@ class UnderlyingNetworkTracker(
                 isWifi = bestWifi,
                 hasIpv6 = best.hasIpv6,
                 syncInitialBaselineToNative = false,
+                isValidated = best.isValidated,
             )
         }
+
+        activeIsValidated = best.isValidated
 
         if (best.hasIpv6 != activeHasIpv6) {
             val lostIpv6 = activeHasIpv6 && !best.hasIpv6
@@ -661,6 +677,7 @@ class UnderlyingNetworkTracker(
                 isWifi = bestWifi,
                 hasIpv6 = best.hasIpv6,
                 syncInitialBaselineToNative = false,
+                isValidated = best.isValidated,
             )
         }
 
@@ -697,6 +714,15 @@ class UnderlyingNetworkTracker(
     @Synchronized
     fun currentActiveHandle(): Long = activeHandle
 
+    @Synchronized
+    fun currentIsValidated(): Boolean = activeHandle != 0L && activeIsValidated
+
+    @Synchronized
+    fun currentIsWifi(): Boolean = activeHandle != 0L && activeIsWifi
+
+    @Synchronized
+    fun currentHasIpv6(): Boolean = activeHandle != 0L && activeHasIpv6
+
     private fun currentNoOpDecision(): NetworkTransitionDecision = NetworkTransitionDecision(
         updateUnderlyingNetworks = false,
         triggerSessionRecovery = false,
@@ -705,6 +731,7 @@ class UnderlyingNetworkTracker(
         isWifi = activeIsWifi,
         hasIpv6 = if (activeHandle == 0L) false else activeHasIpv6,
         syncInitialBaselineToNative = false,
+        isValidated = activeHandle != 0L && activeIsValidated,
     )
 }
 
@@ -796,6 +823,392 @@ private fun isHigherWakeupPriority(
 }
 
 /**
+ * Lean passive network-health overlay separating VPN lifecycle state from actual data-plane usability.
+ *
+ * UI surfaces 3 primary health outcomes (`HEALTHY`, `DEGRADED_PROXY`, `NO_INTERNET`/`TUN_ERROR`)
+ * plus brief `CHECKING` during startup or active underlying-network resync, driven by zero-battery
+ * passive signals.
+ */
+enum class NetworkHealthState {
+    HEALTHY,
+    CHECKING,
+    DEGRADED_PROXY,
+    NO_INTERNET,
+    TUN_ERROR,
+}
+
+/**
+ * Pure passive input signals for [evaluateNetworkHealth].
+ */
+data class NetworkHealthSignals(
+    val vpnState: VpnLifecycleState = VpnLifecycleState.RUNNING,
+    val tunAlive: Boolean = true,
+    val protectFailuresDelta: Long = 0L,
+    val activeHandle: Long = 1L,
+    val isUnderlyingValidated: Boolean = true,
+    val lastUnderlyingApplySucceeded: Boolean = true,
+    val recentDirectAttempts: Long = 0L,
+    val recentDirectFailures: Long = 0L,
+    val consecutiveDirectFailures: Int = 0,
+    val recentDnsFailures: Long = 0L,
+    val recentProxyAttempts: Long = 0L,
+    val recentProxyFailures: Long = 0L,
+    val consecutiveProxyFailures: Int = 0,
+    val isScreenInteractive: Boolean = true,
+    val isDeviceIdleDoze: Boolean = false,
+    val screenOffDurationMs: Long = 0L,
+    val hasOsFirewallEpermEvidence: Boolean = false,
+    val isResyncInProgress: Boolean = false,
+)
+
+internal const val NETWORK_HEALTH_PROLONGED_SCREEN_OFF_MS: Long = 15L * 60_000L
+internal const val WAKE_HANDOFF_RECOVERY_COOLDOWN_MS: Long = 30_000L
+internal const val TUN_SELF_HEAL_COOLDOWN_MS: Long = 5L * 60_000L
+
+/**
+ * Pure, zero-battery passive network health evaluator.
+ *
+ * Precedence:
+ * 1. Idle/disconnected states -> [NetworkHealthState.HEALTHY]; preparing/starting -> [NetworkHealthState.CHECKING].
+ * 2. Local TUN / socket-protect fault (`!tunAlive || protectFailuresDelta > 0`) -> [NetworkHealthState.TUN_ERROR].
+ * 3. Missing physical network (`activeHandle == 0L`) -> [NetworkHealthState.NO_INTERNET].
+ * 4. Brief active resync in progress -> [NetworkHealthState.CHECKING].
+ * 5. Unvalidated physical link (`!isUnderlyingValidated`, e.g. captive portal / dead link) or
+ *    systemic DIRECT + DNS failure (respecting PR #62/#63 screen-off/Doze/EPERM guards) -> [NetworkHealthState.NO_INTERNET].
+ * 6. Physical/direct healthy (`isUnderlyingValidated && directHealthy`) while proxy failures exceed
+ *    threshold (`consecutiveProxyFailures >= 3` or `>= 50%` fail rate with `>= 4` recent attempts,
+ *    respecting screen-off/Doze/OEM-freeze suppression) -> [NetworkHealthState.DEGRADED_PROXY].
+ * 7. Default -> [NetworkHealthState.HEALTHY].
+ */
+fun evaluateNetworkHealth(signals: NetworkHealthSignals): NetworkHealthState {
+    when (signals.vpnState) {
+        VpnLifecycleState.DISCONNECTED,
+        VpnLifecycleState.STOPPING,
+        -> return NetworkHealthState.HEALTHY
+
+        VpnLifecycleState.PREPARING,
+        VpnLifecycleState.STARTING,
+        -> return NetworkHealthState.CHECKING
+
+        VpnLifecycleState.REVOKED,
+        VpnLifecycleState.ERROR,
+        -> return if (!signals.tunAlive || signals.protectFailuresDelta > 0L) {
+            NetworkHealthState.TUN_ERROR
+        } else {
+            NetworkHealthState.HEALTHY
+        }
+
+        VpnLifecycleState.RUNNING,
+        VpnLifecycleState.RECONNECTING,
+        -> Unit
+    }
+
+    // 1. Local TUN liveness or socket-protect failure always takes precedence.
+    if (!signals.tunAlive || signals.protectFailuresDelta > 0L) {
+        return NetworkHealthState.TUN_ERROR
+    }
+
+    // 2. No physical underlying network bound (e.g. airplane mode / total Wi-Fi+cellular drop).
+    if (signals.activeHandle == 0L) {
+        return NetworkHealthState.NO_INTERNET
+    }
+
+    // 3. Brief checking state while wake/handoff underlying resync is actively executing.
+    if (signals.isResyncInProgress) {
+        return NetworkHealthState.CHECKING
+    }
+
+    // 4. Unvalidated physical link (captive portal or dead upstream router) — never mask as HEALTHY.
+    if (!signals.isUnderlyingValidated) {
+        return NetworkHealthState.NO_INTERNET
+    }
+
+    val isSleepOrDozeSuppressed = !signals.isScreenInteractive || signals.isDeviceIdleDoze
+    val isProlongedScreenOff = signals.screenOffDurationMs >= NETWORK_HEALTH_PROLONGED_SCREEN_OFF_MS
+    val isPostSleepEpermFreeze = signals.hasOsFirewallEpermEvidence &&
+        (isSleepOrDozeSuppressed || isProlongedScreenOff)
+
+    val directHighFailRatio = signals.recentDirectAttempts >= 4L &&
+        signals.recentDirectFailures >= 3L &&
+        (signals.recentDirectFailures * 100L) >= (signals.recentDirectAttempts * 50L)
+    val directSystemicFailure = signals.consecutiveDirectFailures >= 3 || directHighFailRatio
+    val dnsSystemicFailure = signals.recentDnsFailures >= 2L
+    val systemicDirectAndDnsFailure = directSystemicFailure && dnsSystemicFailure
+
+    // PR #62/#63 OEM background UID firewall suppression: prolonged screen-off (>= 15m) with
+    // diluted DIRECT failures (>= 15% over >= 8 conns) or kernel EPERM must NOT false-alarm.
+    val directDilutedFreezeFailure =
+        (signals.recentDirectFailures >= 8L &&
+            signals.recentDirectAttempts >= 8L &&
+            (signals.recentDirectFailures * 100L) >= (signals.recentDirectAttempts * 15L)) ||
+            (signals.recentDirectFailures >= 5L && signals.hasOsFirewallEpermEvidence)
+
+    if (!isSleepOrDozeSuppressed && !isPostSleepEpermFreeze && systemicDirectAndDnsFailure) {
+        return NetworkHealthState.NO_INTERNET
+    }
+
+    val suppressProxyForOemFreeze = isSleepOrDozeSuppressed ||
+        isPostSleepEpermFreeze ||
+        (isProlongedScreenOff && (directSystemicFailure || directDilutedFreezeFailure))
+
+    val directHealthy = !directSystemicFailure && !dnsSystemicFailure && !directDilutedFreezeFailure
+    val proxyHighFailRate = signals.recentProxyAttempts >= 4L &&
+        signals.recentProxyFailures >= 3L &&
+        (signals.recentProxyFailures * 100L) >= (signals.recentProxyAttempts * 50L)
+    val proxyDegraded = signals.consecutiveProxyFailures >= 3 || proxyHighFailRate
+
+    if (!suppressProxyForOemFreeze && signals.isUnderlyingValidated && directHealthy && proxyDegraded) {
+        return NetworkHealthState.DEGRADED_PROXY
+    }
+
+    return NetworkHealthState.HEALTHY
+}
+
+/**
+ * Combines Android-side underlying-network & power state with `android_status_json_core` JSON
+ * (`tunAlive`, `lastNetworkHandle`, `protectFailures`, and rolling `recent*` / `passiveHealth`
+ * counters) into [NetworkHealthSignals]. Gracefully defaults absent fields for backward compatibility.
+ */
+fun parseNetworkHealthSignalsFromStatusJson(
+    rawStatusJson: String?,
+    vpnState: VpnLifecycleState,
+    activeHandleOverride: Long? = null,
+    isUnderlyingValidated: Boolean = true,
+    lastUnderlyingApplySucceeded: Boolean = true,
+    protectFailuresBaseline: Long = 0L,
+    isScreenInteractive: Boolean = true,
+    isDeviceIdleDoze: Boolean = false,
+    screenOffDurationMs: Long = 0L,
+    hasOsFirewallEpermEvidence: Boolean = false,
+    isResyncInProgress: Boolean = false,
+): NetworkHealthSignals {
+    val obj = if (!rawStatusJson.isNullOrBlank()) {
+        runCatching { JSONObject(rawStatusJson) }.getOrNull()
+    } else {
+        null
+    }
+    val passiveObj = obj?.optJSONObject("passiveHealth") ?: obj?.optJSONObject("passive_health")
+
+    fun readLong(vararg keys: String, defaultValue: Long = 0L): Long {
+        for (k in keys) {
+            if (obj != null && obj.has(k) && !obj.isNull(k)) {
+                return obj.optLong(k, defaultValue).coerceAtLeast(0L)
+            }
+            if (passiveObj != null && passiveObj.has(k) && !passiveObj.isNull(k)) {
+                return passiveObj.optLong(k, defaultValue).coerceAtLeast(0L)
+            }
+        }
+        return defaultValue
+    }
+
+    fun readInt(vararg keys: String, defaultValue: Int = 0): Int =
+        readLong(*keys, defaultValue = defaultValue.toLong()).toInt()
+
+    val tunAlive = if (obj != null && obj.has("tunAlive") && !obj.isNull("tunAlive")) {
+        obj.optBoolean("tunAlive", true)
+    } else if (obj != null && obj.has("tun_alive") && !obj.isNull("tun_alive")) {
+        obj.optBoolean("tun_alive", true)
+    } else {
+        true
+    }
+
+    val nativeProtectFailures = readLong("protectFailures", "protect_failures", defaultValue = 0L)
+    val effectiveBaseline = if (nativeProtectFailures < protectFailuresBaseline) 0L else protectFailuresBaseline
+    val protectFailuresDelta = (nativeProtectFailures - effectiveBaseline).coerceAtLeast(0L)
+
+    val nativeHandle = if (obj != null && obj.has("lastNetworkHandle") && !obj.isNull("lastNetworkHandle")) {
+        obj.optLong("lastNetworkHandle", -1L).takeIf { it >= 0L }
+    } else if (obj != null && obj.has("last_network_handle") && !obj.isNull("last_network_handle")) {
+        obj.optLong("last_network_handle", -1L).takeIf { it >= 0L }
+    } else {
+        null
+    }
+    val effectiveHandle = when {
+        activeHandleOverride != null -> activeHandleOverride
+        nativeHandle != null -> nativeHandle
+        else -> 1L
+    }
+
+    val jsonEperm = obj?.optBoolean("hasOsFirewallEpermEvidence", false) == true ||
+        passiveObj?.optBoolean("hasOsFirewallEpermEvidence", false) == true ||
+        passiveObj?.optBoolean("has_os_firewall_eperm_evidence", false) == true
+
+    return NetworkHealthSignals(
+        vpnState = vpnState,
+        tunAlive = tunAlive,
+        protectFailuresDelta = protectFailuresDelta,
+        activeHandle = effectiveHandle,
+        isUnderlyingValidated = isUnderlyingValidated,
+        lastUnderlyingApplySucceeded = lastUnderlyingApplySucceeded,
+        recentDirectAttempts = readLong("recentDirectAttempts", "directAttempts", "direct_attempts"),
+        recentDirectFailures = readLong("recentDirectFailures", "directFailures", "direct_failures"),
+        consecutiveDirectFailures = readInt("consecutiveDirectFailures", "consecutive_direct_failures"),
+        recentDnsFailures = readLong("recentDnsFailures", "dnsFailures", "dns_failures"),
+        recentProxyAttempts = readLong("recentProxyAttempts", "proxyAttempts", "proxy_attempts"),
+        recentProxyFailures = readLong("recentProxyFailures", "proxyFailures", "proxy_failures"),
+        consecutiveProxyFailures = readInt("consecutiveProxyFailures", "consecutive_proxy_failures"),
+        isScreenInteractive = isScreenInteractive,
+        isDeviceIdleDoze = isDeviceIdleDoze,
+        screenOffDurationMs = screenOffDurationMs,
+        hasOsFirewallEpermEvidence = hasOsFirewallEpermEvidence || jsonEperm,
+        isResyncInProgress = isResyncInProgress,
+    )
+}
+
+/**
+ * Thread-safe stateful holder combining passive status JSON snapshots with Android lifecycle/network
+ * signals to track [NetworkHealthState] cleanly across polls without duplicate delta drift.
+ */
+class NetworkHealthTracker(
+    initialState: NetworkHealthState = NetworkHealthState.HEALTHY,
+) {
+    @Volatile
+    var currentState: NetworkHealthState = initialState
+        private set
+
+    @Volatile
+    var lastTunAlive: Boolean = true
+        private set
+
+    @Volatile
+    var lastObservedProtectFailures: Long = 0L
+        private set
+
+    private var protectFailuresBaseline: Long = 0L
+
+    @Synchronized
+    fun resetSession(initialState: NetworkHealthState = NetworkHealthState.CHECKING) {
+        currentState = initialState
+        lastTunAlive = true
+        lastObservedProtectFailures = 0L
+        protectFailuresBaseline = 0L
+    }
+
+    @Synchronized
+    fun updateState(state: NetworkHealthState): NetworkHealthState {
+        currentState = state
+        return state
+    }
+
+    @Synchronized
+    fun evaluateAndRecord(signals: NetworkHealthSignals): NetworkHealthState {
+        lastTunAlive = signals.tunAlive
+        val next = evaluateNetworkHealth(signals)
+        currentState = next
+        return next
+    }
+
+    @Synchronized
+    fun evaluateStatusJsonAndRecord(
+        rawStatusJson: String?,
+        vpnState: VpnLifecycleState,
+        activeHandleOverride: Long? = null,
+        isUnderlyingValidated: Boolean = true,
+        lastUnderlyingApplySucceeded: Boolean = true,
+        isScreenInteractive: Boolean = true,
+        isDeviceIdleDoze: Boolean = false,
+        screenOffDurationMs: Long = 0L,
+        hasOsFirewallEpermEvidence: Boolean = false,
+        isResyncInProgress: Boolean = false,
+    ): NetworkHealthState {
+        val obj = if (!rawStatusJson.isNullOrBlank()) {
+            runCatching { JSONObject(rawStatusJson) }.getOrNull()
+        } else {
+            null
+        }
+        val rawProtectFails = when {
+            obj != null && obj.has("protectFailures") && !obj.isNull("protectFailures") ->
+                obj.optLong("protectFailures", 0L).coerceAtLeast(0L)
+            obj != null && obj.has("protect_failures") && !obj.isNull("protect_failures") ->
+                obj.optLong("protect_failures", 0L).coerceAtLeast(0L)
+            else -> 0L
+        }
+        if (rawProtectFails < protectFailuresBaseline) {
+            protectFailuresBaseline = 0L
+        }
+        lastObservedProtectFailures = rawProtectFails
+        val signals = parseNetworkHealthSignalsFromStatusJson(
+            rawStatusJson = rawStatusJson,
+            vpnState = vpnState,
+            activeHandleOverride = activeHandleOverride,
+            isUnderlyingValidated = isUnderlyingValidated,
+            lastUnderlyingApplySucceeded = lastUnderlyingApplySucceeded,
+            protectFailuresBaseline = protectFailuresBaseline,
+            isScreenInteractive = isScreenInteractive,
+            isDeviceIdleDoze = isDeviceIdleDoze,
+            screenOffDurationMs = screenOffDurationMs,
+            hasOsFirewallEpermEvidence = hasOsFirewallEpermEvidence,
+            isResyncInProgress = isResyncInProgress,
+        )
+        return evaluateAndRecord(signals)
+    }
+}
+
+/**
+ * Pure cooldown gate enforcing strict bounds on event-driven wake/handoff recovery (`>= 30s`,
+ * screen-on ONLY, never during screen-off/Doze) and dead-TUN self-heal restarts (max 1 auto-reestablish
+ * per 5 minutes, screen-on ONLY) to guarantee zero battery thrashing.
+ */
+class VpnRecoveryGuard(
+    private val wakeHandoffCooldownMs: Long = WAKE_HANDOFF_RECOVERY_COOLDOWN_MS,
+    private val tunSelfHealCooldownMs: Long = TUN_SELF_HEAL_COOLDOWN_MS,
+) {
+    private var lastWakeHandoffRecoveryElapsedMs: Long = 0L
+    private var lastTunSelfHealElapsedMs: Long = 0L
+
+    @Synchronized
+    fun tryConsumeWakeHandoffRecovery(
+        nowElapsedMs: Long,
+        isScreenInteractive: Boolean,
+        isDeviceIdleDoze: Boolean,
+    ): Boolean {
+        if (!isScreenInteractive || isDeviceIdleDoze || nowElapsedMs <= 0L) {
+            return false
+        }
+        if (lastWakeHandoffRecoveryElapsedMs > 0L &&
+            nowElapsedMs >= lastWakeHandoffRecoveryElapsedMs &&
+            (nowElapsedMs - lastWakeHandoffRecoveryElapsedMs) < wakeHandoffCooldownMs
+        ) {
+            return false
+        }
+        lastWakeHandoffRecoveryElapsedMs = nowElapsedMs
+        return true
+    }
+
+    @Synchronized
+    fun tryConsumeTunSelfHeal(
+        nowElapsedMs: Long,
+        isScreenInteractive: Boolean,
+        isDeviceIdleDoze: Boolean,
+        isSessionRunning: Boolean,
+        tunAlive: Boolean,
+    ): Boolean {
+        if (tunAlive || !isSessionRunning || !isScreenInteractive || isDeviceIdleDoze || nowElapsedMs <= 0L) {
+            return false
+        }
+        if (lastTunSelfHealElapsedMs > 0L &&
+            nowElapsedMs >= lastTunSelfHealElapsedMs &&
+            (nowElapsedMs - lastTunSelfHealElapsedMs) < tunSelfHealCooldownMs
+        ) {
+            return false
+        }
+        lastTunSelfHealElapsedMs = nowElapsedMs
+        return true
+    }
+
+    @Synchronized
+    fun resetWakeCooldown() {
+        lastWakeHandoffRecoveryElapsedMs = 0L
+    }
+
+    @Synchronized
+    fun resetAll() {
+        lastWakeHandoffRecoveryElapsedMs = 0L
+        lastTunSelfHealElapsedMs = 0L
+    }
+}
+
+/**
  * Deterministic state machine tracking `RustClashVpnService` transitions for UI & JUnit tests.
  */
 class VpnStateTracker(initial: VpnLifecycleState = VpnLifecycleState.DISCONNECTED) {
@@ -807,28 +1220,73 @@ class VpnStateTracker(initial: VpnLifecycleState = VpnLifecycleState.DISCONNECTE
     var lastError: String? = null
         private set
 
+    @Volatile
+    var activeUnderlyingHandle: Long = 0L
+        private set
+
+    @Volatile
+    var isUnderlyingValidated: Boolean = true
+        private set
+
+    @Volatile
+    var lastUnderlyingApplySucceeded: Boolean = true
+        private set
+
+    @Volatile
+    var networkHealthState: NetworkHealthState = NetworkHealthState.HEALTHY
+        private set
+
     @Synchronized
     fun onPrepareRequested() {
         state = VpnLifecycleState.PREPARING
         lastError = null
+        networkHealthState = NetworkHealthState.CHECKING
     }
 
     @Synchronized
     fun onStartRequested() {
         state = VpnLifecycleState.STARTING
         lastError = null
+        lastUnderlyingApplySucceeded = true
+        networkHealthState = NetworkHealthState.CHECKING
     }
 
     @Synchronized
     fun onRunning() {
         state = VpnLifecycleState.RUNNING
         lastError = null
+        if (networkHealthState == NetworkHealthState.CHECKING) {
+            networkHealthState = if (activeUnderlyingHandle != 0L && !isUnderlyingValidated) {
+                NetworkHealthState.NO_INTERNET
+            } else {
+                NetworkHealthState.HEALTHY
+            }
+        }
+    }
+
+    @Synchronized
+    fun onUnderlyingNetworkStateChanged(activeHandle: Long, isValidated: Boolean) {
+        activeUnderlyingHandle = activeHandle
+        isUnderlyingValidated = activeHandle != 0L && isValidated
+    }
+
+    @Synchronized
+    fun onUnderlyingApplyResult(succeeded: Boolean) {
+        lastUnderlyingApplySucceeded = succeeded
+    }
+
+    @Synchronized
+    fun onNetworkHealthChanged(health: NetworkHealthState) {
+        networkHealthState = health
     }
 
     @Synchronized
     fun onUnderlyingLost() {
+        activeUnderlyingHandle = 0L
+        isUnderlyingValidated = false
         if (state == VpnLifecycleState.RUNNING) {
             state = VpnLifecycleState.RECONNECTING
+            networkHealthState = NetworkHealthState.NO_INTERNET
         }
     }
 
@@ -854,18 +1312,26 @@ class VpnStateTracker(initial: VpnLifecycleState = VpnLifecycleState.DISCONNECTE
         if (state != VpnLifecycleState.REVOKED && state != VpnLifecycleState.ERROR) {
             state = VpnLifecycleState.DISCONNECTED
         }
+        activeUnderlyingHandle = 0L
+        isUnderlyingValidated = true
+        lastUnderlyingApplySucceeded = true
+        networkHealthState = NetworkHealthState.HEALTHY
     }
 
     @Synchronized
     fun onSystemRevoked() {
         state = VpnLifecycleState.REVOKED
         lastError = "VPN 连接权限已被系统或其他 VPN 应用接管撤销"
+        activeUnderlyingHandle = 0L
+        isUnderlyingValidated = true
+        networkHealthState = NetworkHealthState.HEALTHY
     }
 
     @Synchronized
     fun onError(message: String) {
         state = VpnLifecycleState.ERROR
         lastError = message
+        networkHealthState = NetworkHealthState.HEALTHY
     }
 
     @Synchronized
@@ -874,6 +1340,8 @@ class VpnStateTracker(initial: VpnLifecycleState = VpnLifecycleState.DISCONNECTE
         if (state == VpnLifecycleState.ERROR || state == VpnLifecycleState.REVOKED) {
             state = VpnLifecycleState.DISCONNECTED
         }
+        lastUnderlyingApplySucceeded = true
+        networkHealthState = NetworkHealthState.HEALTHY
     }
 }
 

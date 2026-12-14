@@ -158,6 +158,12 @@ def main() -> int:
                 "Post-handoff telemetry",
                 "Post-TUN DNS/ping status",
                 "Post Wi-Fi toggle status",
+                "TUN data-plane [",
+                "TUN HTTP [",
+                "DemoCluster node switch",
+                "Post-Doze/wake",
+                "Post-airplane",
+                "Subscription rollback",
             )
         ):
             e2e_highlights.append(f"L{idx}: [{tag}] {msg}")

@@ -206,6 +206,185 @@ pub struct LogEntry {
     pub payload: String,
 }
 
+/// Rolling window length (seconds) for [`PassiveHealthSnapshot`].
+pub const PASSIVE_HEALTH_WINDOW_SECS: usize = 120;
+const EMPTY_HEALTH_BUCKET_SEC: u64 = u64::MAX;
+
+/// Returns `true` for TCP destination port 7 (RFC 862 Echo / Android `InetAddress.isReachable()`
+/// reachability probes) which routinely fail with `Connection refused` or timeout and must not
+/// flood `[WARN] [DIAG]` / `important_logs` or pollute passive health failure counters.
+pub fn is_tcp_echo_reachability_probe(network: &str, destination_port: u16) -> bool {
+    destination_port == 7 && network.eq_ignore_ascii_case("tcp")
+}
+
+/// Lightweight rolling-window passive connection health snapshot (120s window, O(1) memory,
+/// zero background threads). Excludes synthetic TCP `:7` (`InetAddress.isReachable()`) probes
+/// and `REJECT`/`ERROR` routes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PassiveHealthSnapshot {
+    pub window_secs: u64,
+    pub direct_attempts: u64,
+    pub direct_failures: u64,
+    pub proxy_attempts: u64,
+    pub proxy_failures: u64,
+    pub consecutive_proxy_failures: u32,
+    pub consecutive_direct_failures: u32,
+    pub last_proxy_success_unix_ms: Option<u64>,
+    pub last_direct_success_unix_ms: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PassiveHealthBucket {
+    epoch_sec: u64,
+    direct_attempts: u32,
+    direct_failures: u32,
+    proxy_attempts: u32,
+    proxy_failures: u32,
+}
+
+impl Default for PassiveHealthBucket {
+    fn default() -> Self {
+        Self {
+            epoch_sec: EMPTY_HEALTH_BUCKET_SEC,
+            direct_attempts: 0,
+            direct_failures: 0,
+            proxy_attempts: 0,
+            proxy_failures: 0,
+        }
+    }
+}
+
+struct PassiveHealthState {
+    buckets: Box<[PassiveHealthBucket; PASSIVE_HEALTH_WINDOW_SECS]>,
+    consecutive_proxy_failures: u32,
+    consecutive_direct_failures: u32,
+    last_proxy_success_unix_ms: Option<u64>,
+    last_direct_success_unix_ms: Option<u64>,
+}
+
+impl PassiveHealthState {
+    fn new() -> Self {
+        Self {
+            buckets: Box::new([PassiveHealthBucket::default(); PASSIVE_HEALTH_WINDOW_SECS]),
+            consecutive_proxy_failures: 0,
+            consecutive_direct_failures: 0,
+            last_proxy_success_unix_ms: None,
+            last_direct_success_unix_ms: None,
+        }
+    }
+}
+
+struct PassiveHealthTracker {
+    state: Mutex<PassiveHealthState>,
+}
+
+impl PassiveHealthTracker {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(PassiveHealthState::new()),
+        }
+    }
+
+    fn record_outcome_at(
+        &self,
+        exit_type: &str,
+        network: &str,
+        destination_port: u16,
+        succeeded: bool,
+        now_ms: u64,
+    ) {
+        if is_tcp_echo_reachability_probe(network, destination_port) {
+            return;
+        }
+        let is_direct = exit_type.eq_ignore_ascii_case("DIRECT");
+        let is_proxy = !is_direct && exit_type.eq_ignore_ascii_case("PROXY");
+        if !is_direct && !is_proxy {
+            return;
+        }
+
+        let sec = now_ms / 1_000;
+        let idx = (sec as usize) % PASSIVE_HEALTH_WINDOW_SECS;
+        let mut st = self.state.lock();
+        let bucket = &mut st.buckets[idx];
+        if bucket.epoch_sec != sec {
+            *bucket = PassiveHealthBucket {
+                epoch_sec: sec,
+                direct_attempts: 0,
+                direct_failures: 0,
+                proxy_attempts: 0,
+                proxy_failures: 0,
+            };
+        }
+
+        if is_direct {
+            bucket.direct_attempts = bucket.direct_attempts.saturating_add(1);
+            if succeeded {
+                st.consecutive_direct_failures = 0;
+                st.last_direct_success_unix_ms = Some(
+                    st.last_direct_success_unix_ms
+                        .map_or(now_ms, |prev| prev.max(now_ms)),
+                );
+            } else {
+                bucket.direct_failures = bucket.direct_failures.saturating_add(1);
+                st.consecutive_direct_failures = st.consecutive_direct_failures.saturating_add(1);
+            }
+        } else {
+            bucket.proxy_attempts = bucket.proxy_attempts.saturating_add(1);
+            if succeeded {
+                st.consecutive_proxy_failures = 0;
+                st.last_proxy_success_unix_ms = Some(
+                    st.last_proxy_success_unix_ms
+                        .map_or(now_ms, |prev| prev.max(now_ms)),
+                );
+            } else {
+                bucket.proxy_failures = bucket.proxy_failures.saturating_add(1);
+                st.consecutive_proxy_failures = st.consecutive_proxy_failures.saturating_add(1);
+            }
+        }
+    }
+
+    fn snapshot_at(&self, now_ms: u64) -> PassiveHealthSnapshot {
+        let now_sec = now_ms / 1_000;
+        let min_sec = now_sec.saturating_sub((PASSIVE_HEALTH_WINDOW_SECS as u64) - 1);
+        let st = self.state.lock();
+        let mut direct_attempts = 0u64;
+        let mut direct_failures = 0u64;
+        let mut proxy_attempts = 0u64;
+        let mut proxy_failures = 0u64;
+        for b in st.buckets.iter() {
+            if b.epoch_sec != EMPTY_HEALTH_BUCKET_SEC
+                && b.epoch_sec >= min_sec
+                && b.epoch_sec <= now_sec
+            {
+                direct_attempts = direct_attempts.saturating_add(b.direct_attempts as u64);
+                direct_failures = direct_failures.saturating_add(b.direct_failures as u64);
+                proxy_attempts = proxy_attempts.saturating_add(b.proxy_attempts as u64);
+                proxy_failures = proxy_failures.saturating_add(b.proxy_failures as u64);
+            }
+        }
+        let consecutive_proxy_failures =
+            (st.consecutive_proxy_failures as u64).min(proxy_failures) as u32;
+        let consecutive_direct_failures =
+            (st.consecutive_direct_failures as u64).min(direct_failures) as u32;
+        PassiveHealthSnapshot {
+            window_secs: PASSIVE_HEALTH_WINDOW_SECS as u64,
+            direct_attempts,
+            direct_failures,
+            proxy_attempts,
+            proxy_failures,
+            consecutive_proxy_failures,
+            consecutive_direct_failures,
+            last_proxy_success_unix_ms: st.last_proxy_success_unix_ms,
+            last_direct_success_unix_ms: st.last_direct_success_unix_ms,
+        }
+    }
+
+    fn reset(&self) {
+        let mut st = self.state.lock();
+        *st = PassiveHealthState::new();
+    }
+}
+
 pub struct ActiveConnection {
     pub id: String,
     pub metadata: ConnectionMetadata,
@@ -224,6 +403,7 @@ pub struct ActiveConnection {
     connect_duration_ms: AtomicU64,
     closed: AtomicBool,
     close_notify: Notify,
+    passive_health: Arc<PassiveHealthTracker>,
 }
 
 impl ActiveConnection {
@@ -235,6 +415,13 @@ impl ActiveConnection {
                 dur,
                 Ordering::Release,
                 Ordering::Relaxed,
+            );
+            self.passive_health.record_outcome_at(
+                &self.exit_type,
+                &self.metadata.network,
+                self.metadata.destination_port,
+                true,
+                TelemetryHub::now_ms(),
             );
         }
     }
@@ -318,6 +505,7 @@ pub struct TelemetryHub {
     min_log_severity: AtomicU8,
     connections: DashMap<String, Arc<ActiveConnection>>,
     activity_notify: Notify,
+    passive_health: Arc<PassiveHealthTracker>,
     recent_diagnostics: Mutex<VecDeque<ConnectionSnapshot>>,
     failed_diagnostics: Mutex<VecDeque<ConnectionSnapshot>>,
     session_resetters: Mutex<Vec<Weak<dyn SessionResetter>>>,
@@ -360,6 +548,7 @@ impl TelemetryHub {
             min_log_severity: AtomicU8::new(log_level_severity("info")),
             connections: DashMap::new(),
             activity_notify: Notify::new(),
+            passive_health: Arc::new(PassiveHealthTracker::new()),
             recent_diagnostics: Mutex::new(VecDeque::with_capacity(MAX_RECENT_DIAGNOSTICS)),
             failed_diagnostics: Mutex::new(VecDeque::with_capacity(MAX_FAILED_DIAGNOSTICS)),
             session_resetters: Mutex::new(Vec::new()),
@@ -369,6 +558,39 @@ impl TelemetryHub {
             traffic_tx,
             log_tx,
         }
+    }
+
+    /// Return an O(1) rolling-window (120s) passive health snapshot of `DIRECT` and `PROXY`
+    /// connection outcomes (excluding synthetic TCP `:7` reachability probes and `REJECT`/`ERROR`).
+    pub fn passive_health_snapshot(&self) -> PassiveHealthSnapshot {
+        self.passive_health.snapshot_at(Self::now_ms())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn passive_health_snapshot_at(&self, now_ms: u64) -> PassiveHealthSnapshot {
+        self.passive_health.snapshot_at(now_ms)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_passive_health_outcome_at(
+        &self,
+        exit_type: &str,
+        network: &str,
+        destination_port: u16,
+        succeeded: bool,
+        now_ms: u64,
+    ) {
+        self.passive_health.record_outcome_at(
+            exit_type,
+            network,
+            destination_port,
+            succeeded,
+            now_ms,
+        );
+    }
+
+    pub fn reset_passive_health(&self) {
+        self.passive_health.reset();
     }
 
     pub fn started_at_ms(&self) -> u64 {
@@ -693,6 +915,7 @@ impl TelemetryHub {
             connect_duration_ms: AtomicU64::new(u64::MAX),
             closed: AtomicBool::new(false),
             close_notify: Notify::new(),
+            passive_health: Arc::clone(&self.passive_health),
         });
         self.connections.insert(id, Arc::clone(&conn));
         self.activity_notify.notify_waiters();
@@ -773,12 +996,29 @@ impl TelemetryHub {
     pub fn record_connection_failed(&self, id: &str, raw_reason: &str) {
         let safe_reason = redact_sensitive_text(raw_reason);
         if let Some((_, conn)) = self.connections.remove(id) {
+            let now_ms = Self::now_ms();
             let mut snap = conn.snapshot();
             snap.status = "failed".to_string();
             snap.error = Some(safe_reason.clone());
-            snap.end_epoch_ms = Some(Self::now_ms());
+            snap.end_epoch_ms = Some(now_ms);
+            let is_port7_probe = is_tcp_echo_reachability_probe(
+                &snap.metadata.network,
+                snap.metadata.destination_port,
+            );
+            if !is_port7_probe {
+                self.passive_health.record_outcome_at(
+                    &snap.exit_type,
+                    &snap.metadata.network,
+                    snap.metadata.destination_port,
+                    false,
+                    now_ms,
+                );
+            }
+            // Downgrade repetitive TCP :7 (`InetAddress.isReachable()`) probes to `debug` so they
+            // never flood `[WARN] [DIAG]` / `important_logs` or evict real diagnostic warnings.
+            let log_level = if is_port7_probe { "debug" } else { "warn" };
             self.push_log(
-                "warn",
+                log_level,
                 format!(
                     "[DIAG] {} [{}] -> {} ({}) failed: {}",
                     format_host_port(&snap.metadata.host, snap.metadata.destination_port),
@@ -874,6 +1114,13 @@ impl TelemetryHub {
             connect_duration_ms: None,
             coalesced_count: 1,
         };
+        self.passive_health.record_outcome_at(
+            &snap.exit_type,
+            &snap.metadata.network,
+            snap.metadata.destination_port,
+            false,
+            now,
+        );
         self.archive_diagnostic(snap);
     }
 
@@ -2094,6 +2341,243 @@ mod tests {
         assert_eq!(
             hub.latest_traffic_point().map(|p| (p.up, p.down)),
             hub.traffic_history().last().map(|p| (p.up, p.down))
+        );
+    }
+
+    #[test]
+    fn tcp_port7_probes_suppressed_from_important_logs_and_passive_health() {
+        let hub = Arc::new(TelemetryHub::new());
+        // Even in debug mode, TCP :7 failures must NEVER enter `important_logs` as `[WARN] [DIAG]`.
+        hub.set_debug_mode(true);
+
+        let tcp_port7_target = TargetAddr::new_ip(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(120, 240, 130, 165)),
+            7,
+        );
+        for _ in 0..5 {
+            let guard = hub.register_connection_guard(
+                "TUN(smoltcp)",
+                "tcp",
+                None,
+                &tcp_port7_target,
+                None,
+                "GEOIP",
+                "CN",
+                vec!["DIRECT".into()],
+            );
+            guard.record_failed("Connection refused (os error 111)");
+        }
+
+        // TCP :7 proxy failure also must not pollute `important_logs` or passive health.
+        {
+            let guard = hub.register_connection_guard(
+                "TUN(smoltcp)",
+                "tcp",
+                None,
+                &tcp_port7_target,
+                None,
+                "MATCH",
+                "",
+                vec!["Node-HK".into()],
+            );
+            guard.record_failed("connect timeout");
+        }
+
+        assert!(
+            hub.important_logs().is_empty(),
+            "TCP :7 probes must never enter important_logs"
+        );
+        let debug_logs = hub.recent_logs();
+        assert_eq!(debug_logs.len(), 6);
+        assert!(
+            debug_logs.iter().all(|l| l.level == "debug"),
+            "TCP :7 failure logs must be downgraded to debug"
+        );
+
+        let snap = hub.passive_health_snapshot();
+        assert_eq!(snap.direct_attempts, 0);
+        assert_eq!(snap.direct_failures, 0);
+        assert_eq!(snap.proxy_attempts, 0);
+        assert_eq!(snap.proxy_failures, 0);
+        assert_eq!(snap.consecutive_direct_failures, 0);
+        assert_eq!(snap.consecutive_proxy_failures, 0);
+
+        // Non-port-7 TCP failure and UDP port 7 failure MUST still log `[WARN] [DIAG]` and count.
+        let real_https = TargetAddr::new_domain("api.openai.com", 443).unwrap();
+        let real_guard = hub.register_connection_guard(
+            "TUN(smoltcp)",
+            "tcp",
+            None,
+            &real_https,
+            None,
+            "MATCH",
+            "",
+            vec!["Node-HK".into()],
+        );
+        real_guard.record_failed("tls handshake eof");
+
+        let udp_port7 =
+            TargetAddr::new_ip(std::net::IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8)), 7);
+        let udp_guard = hub.register_connection_guard(
+            "TUN(smoltcp)",
+            "udp",
+            None,
+            &udp_port7,
+            None,
+            "MATCH",
+            "",
+            vec!["DIRECT".into()],
+        );
+        udp_guard.record_failed("udp timeout");
+
+        let imp = hub.important_logs();
+        assert_eq!(imp.len(), 2);
+        assert!(imp.iter().all(|l| l.level == "warn"));
+        assert!(imp[0].payload.contains("api.openai.com:443"));
+        assert!(imp[1].payload.contains("8.8.8.8:7"));
+
+        let snap_after = hub.passive_health_snapshot();
+        assert_eq!(snap_after.proxy_attempts, 1);
+        assert_eq!(snap_after.proxy_failures, 1);
+        assert_eq!(snap_after.consecutive_proxy_failures, 1);
+        assert_eq!(snap_after.direct_attempts, 1);
+        assert_eq!(snap_after.direct_failures, 1);
+        assert_eq!(snap_after.consecutive_direct_failures, 1);
+    }
+
+    #[test]
+    fn passive_health_window_tracks_direct_and_proxy_outcomes_streaks_and_120s_expiry() {
+        let hub = Arc::new(TelemetryHub::new());
+        let base_ms: u64 = 1_700_000_000_000;
+
+        // 1. Live ConnectionGuard lifecycle integration (success, failure, cancelled, REJECT).
+        let https_target = TargetAddr::new_domain("example.com", 443).unwrap();
+        {
+            // Cancelled pre-handshake connection must NOT count as attempt or failure.
+            let _cancelled = hub.register_connection_guard(
+                "TUN(smoltcp)",
+                "tcp",
+                None,
+                &https_target,
+                None,
+                "MATCH",
+                "",
+                vec!["Node-A".into()],
+            );
+        }
+        {
+            // REJECT connection must NOT pollute direct or proxy health.
+            let rej = hub.register_connection_guard(
+                "TUN(smoltcp)",
+                "tcp",
+                None,
+                &https_target,
+                None,
+                "DOMAIN",
+                "ads.example.com",
+                vec!["REJECT".into()],
+            );
+            rej.record_failed("rejected");
+        }
+        let s0 = hub.passive_health_snapshot();
+        assert_eq!(s0.window_secs, PASSIVE_HEALTH_WINDOW_SECS as u64);
+        assert_eq!(s0.proxy_attempts, 0);
+        assert_eq!(s0.direct_attempts, 0);
+
+        {
+            let p_fail = hub.register_connection_guard(
+                "TUN(smoltcp)",
+                "tcp",
+                None,
+                &https_target,
+                None,
+                "MATCH",
+                "",
+                vec!["Node-A".into()],
+            );
+            p_fail.record_failed("dial timeout");
+        }
+        {
+            let p_ok = hub.register_connection_guard(
+                "TUN(smoltcp)",
+                "tcp",
+                None,
+                &https_target,
+                None,
+                "MATCH",
+                "",
+                vec!["Node-A".into()],
+            );
+            p_ok.mark_established();
+            // Calling mark_established twice must remain idempotent.
+            p_ok.mark_established();
+        }
+        let s1 = hub.passive_health_snapshot();
+        assert_eq!(s1.proxy_attempts, 2);
+        assert_eq!(s1.proxy_failures, 1);
+        assert_eq!(s1.consecutive_proxy_failures, 0);
+        assert!(s1.last_proxy_success_unix_ms.is_some());
+
+        // 2. Deterministic synthetic timestamps for 120s rolling bucket & streak expiration.
+        hub.reset_passive_health();
+        hub.record_passive_health_outcome_at("PROXY", "tcp", 443, true, base_ms);
+        hub.record_passive_health_outcome_at("PROXY", "tcp", 443, false, base_ms + 1_000);
+        hub.record_passive_health_outcome_at("PROXY", "tcp", 443, false, base_ms + 2_000);
+        hub.record_passive_health_outcome_at("PROXY", "tcp", 443, false, base_ms + 3_000);
+        hub.record_passive_health_outcome_at("DIRECT", "tcp", 443, true, base_ms + 1_500);
+        hub.record_passive_health_outcome_at("DIRECT", "tcp", 443, false, base_ms + 2_500);
+        // TCP :7 and ERROR/REJECT must be ignored even via direct tracker call.
+        hub.record_passive_health_outcome_at("PROXY", "tcp", 7, false, base_ms + 3_500);
+        hub.record_passive_health_outcome_at("ERROR", "tcp", 443, false, base_ms + 3_500);
+        hub.record_passive_health_outcome_at("REJECT", "tcp", 443, false, base_ms + 3_500);
+
+        let mid = hub.passive_health_snapshot_at(base_ms + 5_000);
+        assert_eq!(mid.proxy_attempts, 4);
+        assert_eq!(mid.proxy_failures, 3);
+        assert_eq!(mid.consecutive_proxy_failures, 3);
+        assert_eq!(mid.last_proxy_success_unix_ms, Some(base_ms));
+        assert_eq!(mid.direct_attempts, 2);
+        assert_eq!(mid.direct_failures, 1);
+        assert_eq!(mid.consecutive_direct_failures, 1);
+        assert_eq!(mid.last_direct_success_unix_ms, Some(base_ms + 1_500));
+
+        // Advance 121s past `base_ms + 1_000`: only failures at +2s and +3s remain in the 120s window.
+        let partial = hub.passive_health_snapshot_at(base_ms + 121_000);
+        assert_eq!(partial.proxy_attempts, 2);
+        assert_eq!(partial.proxy_failures, 2);
+        assert_eq!(partial.consecutive_proxy_failures, 2);
+        assert_eq!(partial.direct_attempts, 1);
+        assert_eq!(partial.direct_failures, 1);
+        assert_eq!(partial.consecutive_direct_failures, 1);
+
+        // Advance past all recorded buckets (> 120s after +3s): window empties & stale streaks clamp to 0,
+        // while `last_*_success_unix_ms` timestamps remain available for age calculation.
+        let expired = hub.passive_health_snapshot_at(base_ms + 130_000);
+        assert_eq!(expired.proxy_attempts, 0);
+        assert_eq!(expired.proxy_failures, 0);
+        assert_eq!(expired.consecutive_proxy_failures, 0);
+        assert_eq!(expired.direct_attempts, 0);
+        assert_eq!(expired.direct_failures, 0);
+        assert_eq!(expired.consecutive_direct_failures, 0);
+        assert_eq!(expired.last_proxy_success_unix_ms, Some(base_ms));
+        assert_eq!(expired.last_direct_success_unix_ms, Some(base_ms + 1_500));
+
+        // Fresh direct success resets consecutive_direct_failures and advances last_direct_success_unix_ms.
+        hub.record_passive_health_outcome_at("DIRECT", "tcp", 443, false, base_ms + 131_000);
+        hub.record_passive_health_outcome_at("DIRECT", "tcp", 443, false, base_ms + 132_000);
+        assert_eq!(
+            hub.passive_health_snapshot_at(base_ms + 132_000)
+                .consecutive_direct_failures,
+            2
+        );
+        hub.record_passive_health_outcome_at("DIRECT", "tcp", 443, true, base_ms + 133_000);
+        let recovered = hub.passive_health_snapshot_at(base_ms + 133_000);
+        assert_eq!(recovered.direct_attempts, 3);
+        assert_eq!(recovered.direct_failures, 2);
+        assert_eq!(recovered.consecutive_direct_failures, 0);
+        assert_eq!(
+            recovered.last_direct_success_unix_ms,
+            Some(base_ms + 133_000)
         );
     }
 }

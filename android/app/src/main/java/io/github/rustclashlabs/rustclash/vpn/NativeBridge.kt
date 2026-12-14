@@ -116,6 +116,14 @@ object NativeBridge {
         autoSelect: Boolean,
     ): String
 
+    external fun nativeImportUnifiedWithStrictJson(
+        stateDir: String,
+        payload: String,
+        deduplicate: Boolean,
+        autoSelect: Boolean,
+        strictCompat: Boolean,
+    ): String
+
     external fun nativeSelectProxyPersisted(
         stateDir: String,
         groupName: String,
@@ -195,6 +203,12 @@ object NativeBridge {
     external fun nativeRefreshProfileJson(
         stateDir: String,
         profileId: String,
+    ): String
+
+    external fun nativeRefreshProfileWithStrictJson(
+        stateDir: String,
+        profileId: String,
+        strictCompat: Boolean,
     ): String
 
     external fun nativeGetActiveYamlJson(stateDir: String): String

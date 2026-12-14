@@ -1217,6 +1217,7 @@ fn android_update_profile_settings_and_manual_overlay_ffi_e2e() {
                 subscription_url: None,
                 auto_update_interval_secs: Some(86400),
                 activate: true,
+                strict_compat: false,
             })
             .await
             .unwrap();

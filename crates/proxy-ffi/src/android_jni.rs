@@ -1,7 +1,8 @@
 #[cfg(unix)]
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::{
-    collections::HashMap,
+    borrow::Cow,
+    collections::{HashMap, HashSet, VecDeque},
     io,
     path::{Path, PathBuf},
     sync::{
@@ -23,7 +24,8 @@ use parking_lot::Mutex;
 use proxy_core::{
     api::{parse_explain_target, read_process_rss_bytes, read_process_total_vmrss_bytes},
     config::{
-        ClashConfig, ProxyGroupType, ProxyNodeConfig, REDACTED_SECRET, RunMode,
+        ClashConfig, CompatibilityReport, ProxyGroupConfig, ProxyGroupType, ProxyNodeConfig,
+        REDACTED_SECRET, RuleSanitizationReport, RunMode, default_smart_cn_direct_nameservers,
         uri::redact_sensitive_text,
     },
     dns::{FakeIpDnsEngine, PositiveDnsCacheSeed},
@@ -33,7 +35,11 @@ use proxy_core::{
         socket_protect::{clear_global_socket_protector, set_global_socket_protector},
     },
     profile::{
-        NodeMutationReport, ProfileManager, RoutingPresetChoice, default_selected_groups_for_config,
+        CreateProfileSpec, ImportInputKind, NodeMutationReport, PreparedYamlUpdate, ProfileManager,
+        ProfileMetadata, ProfilesSnapshot, RoutingPresetChoice, RulePreset, classify_import_input,
+        classify_rule_preset, default_selected_groups_for_config, extract_clash_deeplink_name,
+        import_unified_transactional, primary_proxy_group_for_config,
+        validate_profile_config_with_context,
     },
     router::{EffectiveOutboundSummary, Router, geodata::GeoDataManager},
 };
@@ -130,6 +136,57 @@ impl Drop for ManagedRuntime {
     }
 }
 
+/// Bounded 120-second rolling window over cumulative `DnsTelemetrySnapshot::upstream_errors`
+/// deltas so transient historical DNS glitches decay instead of permanently poisoning passive
+/// network-health classification (`recentDnsFailures`).
+struct DnsErrorRollingWindow {
+    last_total: u64,
+    buckets: VecDeque<(u64, u64)>,
+}
+
+impl DnsErrorRollingWindow {
+    const fn new() -> Self {
+        Self {
+            last_total: 0,
+            buckets: VecDeque::new(),
+        }
+    }
+
+    fn record_and_recent_total(&mut self, now_sec: u64, current_total: u64) -> u64 {
+        let window_secs = proxy_core::tracker::PASSIVE_HEALTH_WINDOW_SECS as u64;
+        if current_total > self.last_total {
+            let delta = current_total - self.last_total;
+            self.last_total = current_total;
+            if let Some(back) = self.buckets.back_mut()
+                && back.0 == now_sec
+            {
+                back.1 = back.1.saturating_add(delta);
+            } else {
+                self.buckets.push_back((now_sec, delta));
+            }
+        } else if current_total < self.last_total {
+            self.last_total = current_total;
+            if current_total > 0 {
+                self.buckets.push_back((now_sec, current_total));
+            }
+        }
+        let cutoff = now_sec.saturating_sub(window_secs.saturating_sub(1));
+        while let Some(&(sec, _)) = self.buckets.front() {
+            if sec < cutoff {
+                self.buckets.pop_front();
+            } else {
+                break;
+            }
+        }
+        self.buckets.iter().map(|&(_, d)| d).sum()
+    }
+
+    fn reset_window_baseline(&mut self, current_total: u64) {
+        self.last_total = current_total;
+        self.buckets.clear();
+    }
+}
+
 struct AndroidVpnRuntime {
     runtime: Arc<ManagedRuntime>,
     engine: Arc<ProxyEngine>,
@@ -141,6 +198,7 @@ struct AndroidVpnRuntime {
     has_network_baseline: AtomicBool,
     is_wifi: AtomicBool,
     has_ipv6: AtomicBool,
+    dns_error_window: Mutex<DnsErrorRollingWindow>,
 }
 
 /// Fast, microsecond-only pointer swap lock for reading/installing the active `AndroidVpnRuntime`.
@@ -300,6 +358,361 @@ fn yaml_mentions_listener_exposure(yaml_text: &str) -> bool {
         || lower.contains("authentication")
         || lower.contains("external-controller")
         || lower.contains("external_controller")
+}
+
+fn sanitize_android_prepared_yaml(cfg: &mut ClashConfig, yaml: &mut String) -> Result<(), String> {
+    if needs_local_only_sanitization(cfg) || yaml_mentions_listener_exposure(yaml) {
+        enforce_android_local_only_config(cfg);
+        *yaml = cfg
+            .to_disk_yaml_string()
+            .map_err(|e| redact_sensitive_text(&e.to_string()))?;
+    } else {
+        enforce_android_local_only_config(cfg);
+    }
+    Ok(())
+}
+
+fn strip_yaml_scalar_value(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed.strip_prefix('"') {
+        if let Some(end) = inner.find('"') {
+            return inner[..end].trim();
+        }
+    } else if let Some(inner) = trimmed.strip_prefix('\'')
+        && let Some(end) = inner.find('\'')
+    {
+        return inner[..end].trim();
+    }
+    let without_comment = trimmed
+        .split_once(" #")
+        .map(|(v, _)| v)
+        .or_else(|| trimmed.split_once("\t#").map(|(v, _)| v))
+        .unwrap_or(trimmed);
+    without_comment.trim()
+}
+
+fn rewrite_flow_dns_listen_line(line: &str) -> Option<String> {
+    let brace_start = line.find('{')?;
+    let brace_end = line.rfind('}')?;
+    if brace_end <= brace_start {
+        return None;
+    }
+    let body = &line[brace_start + 1..brace_end];
+    let mut changed = false;
+    let mut parts: Vec<String> = Vec::new();
+    for part in body.split(',') {
+        if let Some((k_raw, v_raw)) = part.split_once(':') {
+            let k_clean = k_raw.trim().trim_matches('"').trim_matches('\'');
+            if k_clean.eq_ignore_ascii_case("listen") {
+                let v_clean = strip_yaml_scalar_value(v_raw);
+                if is_non_loopback_dns_listen(v_clean) {
+                    changed = true;
+                    parts.push(format!("{k_raw}: \"127.0.0.1:0\""));
+                    continue;
+                }
+            }
+        }
+        parts.push(part.to_string());
+    }
+    if changed {
+        Some(format!(
+            "{}{{{}}}{}",
+            &line[..brace_start],
+            parts.join(","),
+            &line[brace_end + 1..]
+        ))
+    } else {
+        None
+    }
+}
+
+/// Sanitize non-loopback `dns.listen` entries inside raw Clash YAML text before passing to
+/// `import_unified_transactional` / `import_unified_input_with_compat` so Android persists
+/// strictly local-only YAML in a single atomic commit while preserving the complete
+/// `CompatibilityReport` (unsupported proxies, pruned providers, emptied groups, etc.).
+fn sanitize_yaml_dns_listen_for_android(raw_yaml: &str) -> Cow<'_, str> {
+    if !raw_yaml.to_ascii_lowercase().contains("listen") {
+        return Cow::Borrowed(raw_yaml);
+    }
+    let mut in_dns_section = false;
+    let mut changed = false;
+    let mut out_lines: Vec<Cow<'_, str>> = Vec::new();
+    for line in raw_yaml.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            out_lines.push(Cow::Borrowed(line));
+            continue;
+        }
+        let is_top_level = !line.starts_with(' ') && !line.starts_with('\t');
+        if is_top_level {
+            if let Some((k_raw, rest)) = line.split_once(':') {
+                let k_clean = k_raw.trim().trim_matches('"').trim_matches('\'');
+                if k_clean.eq_ignore_ascii_case("dns") {
+                    if rest.trim_start().starts_with('{') {
+                        in_dns_section = false;
+                        if let Some(rewritten) = rewrite_flow_dns_listen_line(line) {
+                            changed = true;
+                            out_lines.push(Cow::Owned(rewritten));
+                            continue;
+                        }
+                    } else {
+                        in_dns_section = true;
+                    }
+                    out_lines.push(Cow::Borrowed(line));
+                    continue;
+                }
+            }
+            in_dns_section = false;
+            out_lines.push(Cow::Borrowed(line));
+            continue;
+        }
+        if in_dns_section && let Some((k_raw, v_raw)) = trimmed.split_once(':') {
+            let k_clean = k_raw.trim().trim_matches('"').trim_matches('\'');
+            if k_clean.eq_ignore_ascii_case("listen") {
+                let v_clean = strip_yaml_scalar_value(v_raw);
+                if is_non_loopback_dns_listen(v_clean) {
+                    let indent_len = line.len() - line.trim_start().len();
+                    let indent = &line[..indent_len];
+                    changed = true;
+                    out_lines.push(Cow::Owned(format!("{indent}listen: \"127.0.0.1:0\"")));
+                    continue;
+                }
+            }
+        }
+        out_lines.push(Cow::Borrowed(line));
+    }
+    if changed {
+        Cow::Owned(out_lines.join("\n"))
+    } else {
+        Cow::Borrowed(raw_yaml)
+    }
+}
+
+fn derive_subscription_profile_name(raw_input: &str, normalized_url: &str) -> String {
+    if let Some(hint) = extract_clash_deeplink_name(raw_input) {
+        let trimmed = hint.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    let after_scheme = normalized_url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(normalized_url);
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    let clean = host.trim();
+    if !clean.is_empty() && clean.parse::<std::net::IpAddr>().is_err() {
+        format!("Sub ({clean})")
+    } else {
+        "HTTPS Subscription".to_string()
+    }
+}
+
+fn engine_state_dir_opt(engine: &ProxyEngine) -> Option<PathBuf> {
+    let d = engine.state_dir();
+    (!d.as_os_str().is_empty()).then_some(d)
+}
+
+fn build_rule_sanitization_json(rep: &RuleSanitizationReport, mode: RunMode) -> serde_json::Value {
+    serde_json::json!({
+        "inputRuleCount": rep.input_rule_count,
+        "keptRuleCount": rep.kept_rule_count,
+        "filteredRuleCount": rep.filtered_rule_count,
+        "synthesizedMatchFallback": rep.synthesized_match_fallback,
+        "matchOnlyFallback": rep.match_only_fallback,
+        "matchFallbackTarget": rep.match_fallback_target,
+        "warningSummary": rep.warning_summary(mode).map(|w| redact_sensitive_text(&w)),
+    })
+}
+
+fn build_compatibility_report_json(
+    compat: &CompatibilityReport,
+    mode: RunMode,
+) -> serde_json::Value {
+    let skipped_proxies: Vec<serde_json::Value> = compat
+        .skipped_proxies
+        .iter()
+        .map(|s| {
+            serde_json::json!({
+                "name": s.name,
+                "protocol": s.protocol,
+                "reason": redact_sensitive_text(&s.reason),
+            })
+        })
+        .collect();
+    let pruned_rule_providers: Vec<serde_json::Value> = compat
+        .pruned_rule_providers
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "name": p.name,
+                "providerType": p.provider_type,
+                "format": p.format,
+                "reason": redact_sensitive_text(&p.reason),
+            })
+        })
+        .collect();
+    let emptied_groups: Vec<serde_json::Value> = compat
+        .emptied_groups
+        .iter()
+        .map(|g| {
+            serde_json::json!({
+                "name": g.name,
+                "reason": g.reason.as_str(),
+                "fallback": g.fallback,
+                "detail": redact_sensitive_text(&g.detail),
+            })
+        })
+        .collect();
+    let rewritten_rules: Vec<serde_json::Value> = compat
+        .rewritten_rules
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "originalRule": redact_sensitive_text(&r.original_rule),
+                "originalTarget": r.original_target,
+                "rewrittenTarget": r.rewritten_target,
+                "reason": redact_sensitive_text(&r.reason),
+            })
+        })
+        .collect();
+    let downgraded_groups: Vec<serde_json::Value> = compat
+        .downgraded_groups
+        .iter()
+        .map(|d| {
+            serde_json::json!({
+                "name": d.name,
+                "originalType": d.original_type,
+                "mappedType": d.mapped_type,
+                "reason": redact_sensitive_text(&d.reason),
+                "strictViolation": d.is_strict_violation(),
+            })
+        })
+        .collect();
+    let warning_summary = compat
+        .warning_summary(mode)
+        .map(|w| redact_sensitive_text(&w));
+    serde_json::json!({
+        "skippedProxies": skipped_proxies,
+        "prunedRuleProviders": pruned_rule_providers,
+        "emptiedGroups": emptied_groups,
+        "rewrittenRules": rewritten_rules,
+        "downgradedGroups": downgraded_groups,
+        "inputRuleCount": compat.input_rule_count,
+        "keptRuleCount": compat.kept_rule_count,
+        "filteredRuleCount": compat.filtered_rule_count,
+        "synthesizedMatchFallback": compat.synthesized_match_fallback,
+        "matchOnlyFallback": compat.match_only_fallback,
+        "matchOnlyFallbackTarget": compat.match_only_fallback_target,
+        "warningSummary": warning_summary,
+        "hasIssues": compat.has_issues(),
+    })
+}
+
+fn serialize_profile_metadata_json(meta: &ProfileMetadata) -> serde_json::Value {
+    let mut val = serde_json::to_value(meta).unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "lastSkippedCount".to_string(),
+            serde_json::json!(meta.last_skipped_count),
+        );
+        obj.insert(
+            "lastFilteredRuleCount".to_string(),
+            serde_json::json!(meta.last_filtered_rule_count),
+        );
+        obj.insert(
+            "lastEmptiedGroupCount".to_string(),
+            serde_json::json!(meta.last_emptied_group_count),
+        );
+        obj.insert(
+            "lastPrunedProviderCount".to_string(),
+            serde_json::json!(meta.last_pruned_provider_count),
+        );
+        obj.insert(
+            "lastRewrittenRuleCount".to_string(),
+            serde_json::json!(meta.last_rewritten_rule_count),
+        );
+        obj.insert(
+            "lastDowngradedGroupCount".to_string(),
+            serde_json::json!(meta.last_downgraded_group_count),
+        );
+        obj.insert(
+            "matchOnlyFallbackTarget".to_string(),
+            serde_json::json!(meta.match_only_fallback_target),
+        );
+    }
+    val
+}
+
+fn serialize_profiles_snapshot_json(snap: &ProfilesSnapshot) -> serde_json::Value {
+    let profiles: Vec<serde_json::Value> = snap
+        .profiles
+        .iter()
+        .map(serialize_profile_metadata_json)
+        .collect();
+    serde_json::json!({
+        "active_profile_id": snap.active_profile_id,
+        "onboarding_completed": snap.onboarding_completed,
+        "secret_backend": snap.secret_backend,
+        "profiles": profiles,
+    })
+}
+
+fn prepare_android_yaml_update(
+    mgr: &ProfileManager,
+    profile_id: &str,
+    yaml_text: &str,
+    live_fallback_cfg: Option<&ClashConfig>,
+    state_dir: Option<&Path>,
+) -> Result<PreparedYamlUpdate, String> {
+    let prev_disk_cfg = mgr.load_profile_config_by_id(profile_id);
+    let mut parsed = ClashConfig::from_yaml_str_unchecked(yaml_text)
+        .map_err(|e| redact_sensitive_text(&e.to_string()))?;
+    if let Some(ref prev) = prev_disk_cfg {
+        parsed.restore_redacted_from(prev);
+    }
+    if let Some(live_prev) = live_fallback_cfg {
+        parsed.restore_redacted_from(live_prev);
+    }
+    let needs_sanitize = needs_local_only_sanitization(&parsed);
+    enforce_android_local_only_config(&mut parsed);
+
+    let sanitized_yaml_owned;
+    let should_preserve_raw = !yaml_text.contains(REDACTED_SECRET)
+        && !needs_sanitize
+        && !yaml_mentions_listener_exposure(yaml_text);
+    let effective_yaml = if should_preserve_raw {
+        yaml_text
+    } else {
+        sanitized_yaml_owned = parsed
+            .to_disk_yaml_string()
+            .map_err(|e| redact_sensitive_text(&e.to_string()))?;
+        sanitized_yaml_owned.as_str()
+    };
+
+    let mut prepared = mgr
+        .prepare_yaml_update_with_fallback(
+            profile_id,
+            effective_yaml,
+            live_fallback_cfg,
+            state_dir,
+            None,
+        )
+        .map_err(|e| redact_sensitive_text(&e.to_string()))?;
+    sanitize_android_prepared_yaml(&mut prepared.config, &mut prepared.yaml)?;
+    if should_preserve_raw {
+        prepared.yaml = yaml_text.to_string();
+    }
+    Ok(prepared)
 }
 
 fn clear_pending_jni_exception(env: &mut JNIEnv<'_>) -> bool {
@@ -1198,6 +1611,7 @@ fn start_android_vpn_with_state_dir_and_jvm(
         has_network_baseline: AtomicBool::new(false),
         is_wifi: AtomicBool::new(true),
         has_ipv6: AtomicBool::new(true),
+        dns_error_window: Mutex::new(DnsErrorRollingWindow::new()),
     };
 
     let cancelled = {
@@ -1279,11 +1693,13 @@ pub fn notify_android_network_changed_with_caps_core(
     let state = {
         let guard = ANDROID_RUNTIME.lock();
         if let Some(rt) = guard.as_ref() {
-            if network_handle == 0 {
+            let mut reset_dns_window = false;
+            let next_state = if network_handle == 0 {
                 let prev_handle = rt.last_network_handle.swap(0, Ordering::AcqRel);
                 rt.is_wifi.store(false, Ordering::Release);
                 rt.has_ipv6.store(false, Ordering::Release);
                 if prev_handle != 0 {
+                    reset_dns_window = true;
                     HandoffState::Changed(Arc::clone(&rt.engine), prev_handle)
                 } else {
                     HandoffState::NoChange
@@ -1299,15 +1715,27 @@ pub fn notify_android_network_changed_with_caps_core(
                     HandoffState::NoChange
                 } else if prev_handle != network_handle || prev_wifi != is_wifi {
                     rt.network_transitions.fetch_add(1, Ordering::Relaxed);
+                    reset_dns_window = true;
                     HandoffState::Changed(Arc::clone(&rt.engine), prev_handle)
                 } else if prev_ipv6 && !has_ipv6 {
+                    reset_dns_window = true;
                     HandoffState::Changed(Arc::clone(&rt.engine), prev_handle)
                 } else if !prev_ipv6 && has_ipv6 {
                     HandoffState::Ipv6Gained(Arc::clone(&rt.engine))
                 } else {
                     HandoffState::NoChange
                 }
+            };
+            if reset_dns_window {
+                let dns_errors = rt
+                    .engine
+                    .router()
+                    .dns()
+                    .telemetry_snapshot()
+                    .upstream_errors;
+                rt.dns_error_window.lock().reset_window_baseline(dns_errors);
             }
+            next_state
         } else {
             HandoffState::Offline
         }
@@ -1371,18 +1799,51 @@ pub fn android_status_json_core() -> serde_json::Value {
             .unwrap_or((0, 0));
         let (up_total, down_total) = rt.engine.hub().totals();
         #[cfg(unix)]
-        let (rx_pkts, tx_pkts) = rt
+        let (rx_pkts, tx_pkts, tx_write_drops, tun_alive, tun_last_error) = rt
             .fd_bridge
             .as_ref()
-            .map(|b| (b.rx_packets(), b.tx_packets()))
-            .unwrap_or((0, 0));
+            .map(|b| {
+                (
+                    b.rx_packets(),
+                    b.tx_packets(),
+                    b.tx_write_drops(),
+                    b.is_rx_alive(),
+                    b.last_rx_error(),
+                )
+            })
+            .unwrap_or((0, 0, 0, false, None));
         #[cfg(not(unix))]
-        let (rx_pkts, tx_pkts) = (0u64, 0u64);
+        let (rx_pkts, tx_pkts, tx_write_drops, tun_alive, tun_last_error) =
+            (0u64, 0u64, 0u64, false, None::<String>);
         let router = rt.engine.router();
         let eff = router.effective_primary_outbound();
         let active_delay = router.delays().latest_delay(&eff.effective_outbound);
+        let passive = rt.engine.passive_health_snapshot();
+        let dns_snap = router.dns().telemetry_snapshot();
+        let now_sec = proxy_core::tracker::TelemetryHub::now_ms() / 1000;
+        let recent_dns_failures = rt
+            .dns_error_window
+            .lock()
+            .record_and_recent_total(now_sec, dns_snap.upstream_errors);
+        let protect_failures = rt.protector.fail_count();
+        let last_network_handle = rt.last_network_handle.load(Ordering::Acquire);
 
-        serde_json::json!({
+        let passive_health = serde_json::json!({
+            "windowSecs": passive.window_secs,
+            "directAttempts": passive.direct_attempts,
+            "directFailures": passive.direct_failures,
+            "proxyAttempts": passive.proxy_attempts,
+            "proxyFailures": passive.proxy_failures,
+            "consecutiveProxyFailures": passive.consecutive_proxy_failures,
+            "consecutiveDirectFailures": passive.consecutive_direct_failures,
+            "lastProxySuccessUnixMs": passive.last_proxy_success_unix_ms,
+            "lastDirectSuccessUnixMs": passive.last_direct_success_unix_ms,
+            "dnsQueries": dns_snap.total_queries,
+            "dnsErrors": dns_snap.upstream_errors,
+            "recentDnsFailures": recent_dns_failures,
+        });
+
+        let mut payload = serde_json::json!({
             "running": true,
             "demoActive": rt.engine.demo_info().enabled,
             "mode": router.mode().as_str(),
@@ -1402,15 +1863,35 @@ pub fn android_status_json_core() -> serde_json::Value {
             "activeConnections": rt.engine.hub().active_connection_count(),
             "fakeIpEntries": router.dns().entry_count(),
             "protectedSockets": rt.protector.tcp_count() + rt.protector.udp_count(),
+            "protectFailures": protect_failures,
+            "tunAlive": tun_alive,
+            "tunLastError": tun_last_error,
             "tunRxPackets": rx_pkts,
             "tunTxPackets": tx_pkts,
+            "txWriteDrops": tx_write_drops,
+            "lastNetworkHandle": last_network_handle,
             "networkTransitions": rt.network_transitions.load(Ordering::Relaxed),
             "isWifi": rt.is_wifi.load(Ordering::Acquire),
             "hasIpv6": rt.has_ipv6.load(Ordering::Acquire),
-        })
+            "passiveHealth": passive_health,
+        });
+        if let Some(ref err) = tun_last_error
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert(
+                "lastRxError".to_string(),
+                serde_json::Value::String(err.clone()),
+            );
+        }
+        payload
     } else {
         serde_json::json!({
             "running": false,
+            "tunAlive": false,
+            "tunLastError": serde_json::Value::Null,
+            "lastNetworkHandle": 0,
+            "txWriteDrops": 0,
+            "protectFailures": 0,
         })
     }
 }
@@ -1421,6 +1902,16 @@ fn build_android_mutation_json(
     vpn_running: bool,
     live_eff: Option<EffectiveOutboundSummary>,
 ) -> serde_json::Value {
+    build_android_mutation_json_with_mode(mgr, report, vpn_running, live_eff, None)
+}
+
+fn build_android_mutation_json_with_mode(
+    mgr: &ProfileManager,
+    report: &NodeMutationReport,
+    vpn_running: bool,
+    live_eff: Option<EffectiveOutboundSummary>,
+    compat_mode: Option<RunMode>,
+) -> serde_json::Value {
     let redacted_nodes = mgr.list_active_nodes_redacted().unwrap_or_default();
     let state_dir = mgr.state_dir();
     record_state_dir(&state_dir);
@@ -1428,6 +1919,15 @@ fn build_android_mutation_json(
         compute_offline_effective_summary(&report.config, &report.selected_groups, Some(&state_dir))
     });
     let primary_grp = primary_selector_group_name(&report.config);
+    let eff_mode = compat_mode.unwrap_or(report.config.mode);
+    let rule_sanitization_json = report
+        .rule_sanitization
+        .as_ref()
+        .map(|r| build_rule_sanitization_json(r, eff_mode));
+    let compatibility_report_json = report
+        .compatibility_report
+        .as_ref()
+        .map(|c| build_compatibility_report_json(c, eff_mode));
     serde_json::json!({
         "ok": true,
         "vpnRunning": vpn_running,
@@ -1441,6 +1941,8 @@ fn build_android_mutation_json(
         "removedNodes": report.removed_nodes,
         "skippedDuplicates": report.skipped_duplicates,
         "skippedUnsupported": report.skipped_unsupported,
+        "ruleSanitization": rule_sanitization_json,
+        "compatibilityReport": compatibility_report_json,
         "totalNodes": report.total_nodes,
         "primaryGroup": primary_grp,
         "selectedGroups": report.selected_groups,
@@ -1579,11 +2081,27 @@ pub fn android_import_unified_core(
     deduplicate: bool,
     auto_select: bool,
 ) -> Result<serde_json::Value, String> {
+    android_import_unified_with_strict_core(state_dir, raw_input, deduplicate, auto_select, false)
+}
+
+/// Offline + Live 2-phase transactional unified import with opt-in `strict_compat` enforcement
+/// and pre-commit Android local-only sanitization.
+pub fn android_import_unified_with_strict_core(
+    state_dir: &Path,
+    raw_input: &str,
+    deduplicate: bool,
+    auto_select: bool,
+    strict_compat: bool,
+) -> Result<serde_json::Value, String> {
     record_state_dir(state_dir);
+    let (kind, normalized) =
+        classify_import_input(raw_input).map_err(|e| redact_sensitive_text(&e.to_string()))?;
+
     if let Some((runtime, engine)) = live_runtime_and_engine() {
         let mgr = engine
             .ensure_profile_manager()
             .map_err(|e| redact_sensitive_text(&e.to_string()))?;
+        let eng_state_dir = engine_state_dir_opt(&engine);
         let prev_snap = mgr.snapshot();
         let prev_active_id = prev_snap.active_profile_id;
         let prev_active_was_empty = prev_snap
@@ -1591,55 +2109,184 @@ pub fn android_import_unified_core(
             .iter()
             .find(|p| p.id == prev_active_id)
             .is_some_and(|p| p.proxy_count == 0);
-        let prev_ids: std::collections::HashSet<String> =
-            prev_snap.profiles.into_iter().map(|p| p.id).collect();
-        let mut report = runtime
-            .block_on(engine.import_unified_live(raw_input, None, deduplicate, auto_select))
-            .map_err(|e| redact_sensitive_text(&e.to_string()))?;
-        let after_snap = mgr.snapshot();
-        let imported_profile_id = after_snap
-            .profiles
-            .iter()
-            .find(|p| !prev_ids.contains(&p.id))
-            .map(|p| p.id.clone())
-            .unwrap_or_else(|| after_snap.active_profile_id.clone());
-        if (needs_local_only_sanitization(&report.config)
-            || needs_local_only_sanitization(&engine.config_snapshot()))
-            && mgr.active_profile_id() == imported_profile_id
-        {
-            enforce_android_local_only_config(&mut report.config);
-            let sel = mgr
-                .persist_active_yaml(&report.config, None, None)
-                .map_err(|e| redact_sensitive_text(&e.to_string()))?;
-            if !engine.demo_info().enabled {
-                runtime
-                    .block_on(
-                        engine.activate_profile_config_with_selections(
-                            report.config.clone(),
-                            Some(&sel),
-                        ),
-                    )
+        let prev_ids: HashSet<String> = prev_snap.profiles.into_iter().map(|p| p.id).collect();
+
+        let (report, imported_profile_id, imported_mode) = match kind {
+            ImportInputKind::HttpsSubscriptionUrl => {
+                let sub_name = derive_subscription_profile_name(raw_input, &normalized);
+                let should_activate = auto_select || prev_active_was_empty;
+                let mut prepared = runtime
+                    .block_on(mgr.prepare_create_profile(
+                        CreateProfileSpec {
+                            name: sub_name,
+                            yaml: None,
+                            uris: None,
+                            subscription_url: Some(normalized.clone()),
+                            auto_update_interval_secs: Some(3600),
+                            activate: should_activate,
+                            strict_compat,
+                        },
+                        eng_state_dir.as_deref(),
+                        None,
+                    ))
+                    .map_err(|e| {
+                        redact_sensitive_text(&e.to_string())
+                            .replace(&normalized, "***REDACTED_URL***")
+                    })?;
+
+                sanitize_android_prepared_yaml(&mut prepared.config, &mut prepared.yaml)?;
+
+                let prev_live_snap = engine.config_snapshot();
+                let prev_live_sel = engine.router().manual_selections_snapshot();
+                if should_activate {
+                    runtime
+                        .block_on(engine.activate_profile_config_with_selections(
+                            prepared.config.clone(),
+                            Some(&prepared.meta.selected_groups),
+                        ))
+                        .map_err(|e| {
+                            redact_sensitive_text(&e.to_string())
+                                .replace(&normalized, "***REDACTED_URL***")
+                        })?;
+                }
+
+                let imported_id = prepared.profile_id.clone();
+                let created_cfg = prepared.config.clone();
+                let compat = prepared.compatibility_report.clone();
+                let rule_sanitization = prepared.rule_sanitization.clone();
+                let created_mode = created_cfg.mode;
+                let committed_meta = match mgr.commit_prepared_create(prepared) {
+                    Ok(m) => m,
+                    Err(err) => {
+                        if should_activate {
+                            let _ =
+                                runtime.block_on(engine.activate_profile_config_with_selections(
+                                    prev_live_snap,
+                                    Some(&prev_live_sel),
+                                ));
+                        }
+                        return Err(redact_sensitive_text(&err.to_string())
+                            .replace(&normalized, "***REDACTED_URL***"));
+                    }
+                };
+
+                let skipped_unsupported = compat.skipped_proxies.clone();
+                let (added_nodes, report_cfg, selected_groups) = if should_activate {
+                    let added: Vec<String> = created_cfg
+                        .proxies
+                        .iter()
+                        .map(|n| n.name().to_string())
+                        .collect();
+                    (added, created_cfg, committed_meta.selected_groups)
+                } else {
+                    let added: Vec<String> = created_cfg
+                        .proxies
+                        .iter()
+                        .map(|n| n.name().to_string())
+                        .collect();
+                    let active_cfg = mgr
+                        .load_active_config()
+                        .map(|(c, _)| c)
+                        .unwrap_or(created_cfg);
+                    let active_sel = mgr.active_selected_groups();
+                    (added, active_cfg, active_sel)
+                };
+                let total_nodes = report_cfg.proxies.len();
+                let rep = NodeMutationReport {
+                    input_kind: Some(ImportInputKind::HttpsSubscriptionUrl),
+                    added_nodes,
+                    updated_node: None,
+                    removed_nodes: Vec::new(),
+                    skipped_duplicates: 0,
+                    skipped_unsupported,
+                    rule_sanitization,
+                    compatibility_report: Some(compat),
+                    total_nodes,
+                    selected_groups,
+                    config: report_cfg,
+                };
+                (rep, imported_id, created_mode)
+            }
+            ImportInputKind::ClashYaml => {
+                let sanitized_yaml = sanitize_yaml_dns_listen_for_android(&normalized);
+                let mut rep = runtime
+                    .block_on(import_unified_transactional(
+                        &engine,
+                        &mgr,
+                        sanitized_yaml.as_ref(),
+                        None,
+                        deduplicate,
+                        auto_select,
+                        None,
+                        strict_compat,
+                    ))
                     .map_err(|e| redact_sensitive_text(&e.to_string()))?;
+                enforce_android_local_only_config(&mut rep.config);
+                let after_snap = mgr.snapshot();
+                let imported_id = after_snap
+                    .profiles
+                    .iter()
+                    .find(|p| !prev_ids.contains(&p.id))
+                    .map(|p| p.id.clone())
+                    .unwrap_or_else(|| after_snap.active_profile_id.clone());
+                let imported_mode = if imported_id == after_snap.active_profile_id {
+                    rep.config.mode
+                } else {
+                    mgr.load_profile_config_by_id(&imported_id)
+                        .map(|c| c.mode)
+                        .unwrap_or(rep.config.mode)
+                };
+                (rep, imported_id, imported_mode)
             }
-        } else {
-            enforce_android_local_only_config(&mut report.config);
-        }
-        if !auto_select
-            && !prev_active_was_empty
-            && mgr.active_profile_id() != prev_active_id
-            && prev_ids.contains(&prev_active_id)
-            && let Ok(mut prev_cfg) = mgr.set_active_profile(&prev_active_id)
-        {
-            enforce_android_local_only_config(&mut prev_cfg);
-            let prev_sel = mgr.active_selected_groups();
-            if !engine.demo_info().enabled {
-                let _ = runtime.block_on(
-                    engine.activate_profile_config_with_selections(prev_cfg, Some(&prev_sel)),
-                );
+            ImportInputKind::ShareUris | ImportInputKind::Base64UriList => {
+                let mut rep = runtime
+                    .block_on(import_unified_transactional(
+                        &engine,
+                        &mgr,
+                        raw_input,
+                        None,
+                        deduplicate,
+                        auto_select,
+                        None,
+                        strict_compat,
+                    ))
+                    .map_err(|e| redact_sensitive_text(&e.to_string()))?;
+                enforce_android_local_only_config(&mut rep.config);
+                let imported_id = mgr.active_profile_id();
+                let imported_mode = rep.config.mode;
+                (rep, imported_id, imported_mode)
             }
-        }
+        };
+
         let eff = engine.router().effective_primary_outbound();
-        let mut out = build_android_mutation_json(&mgr, &report, true, Some(eff));
+        engine.hub().push_log(
+            "info",
+            format!(
+                "Imported {} node(s) ({} skipped duplicate, {} skipped unsupported), active outbound: {} ({})",
+                report.added_nodes.len(),
+                report.skipped_duplicates,
+                report.skipped_unsupported.len(),
+                eff.effective_outbound,
+                eff.effective_protocol
+            ),
+        );
+        if let Some(ref compat) = report.compatibility_report
+            && let Some(warn_msg) = compat.warning_summary(imported_mode)
+        {
+            engine.hub().push_log("warn", warn_msg);
+        } else if let Some(ref rule_rep) = report.rule_sanitization
+            && let Some(warn_msg) = rule_rep.warning_summary(imported_mode)
+        {
+            engine.hub().push_log("warn", warn_msg);
+        }
+
+        let mut out = build_android_mutation_json_with_mode(
+            &mgr,
+            &report,
+            true,
+            Some(eff),
+            Some(imported_mode),
+        );
         if let Some(obj) = out.as_object_mut() {
             obj.insert(
                 "importedProfileId".to_string(),
@@ -1659,43 +2306,135 @@ pub fn android_import_unified_core(
         .iter()
         .find(|p| p.id == prev_active_id)
         .is_some_and(|p| p.proxy_count == 0);
-    let prev_ids: std::collections::HashSet<String> =
-        prev_snap.profiles.into_iter().map(|p| p.id).collect();
+    let prev_ids: HashSet<String> = prev_snap.profiles.into_iter().map(|p| p.id).collect();
     let temp_rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| format!("Tokio init failed: {e}"))?;
-    let mut report = temp_rt
-        .block_on(mgr.import_unified_input(raw_input, None, deduplicate, auto_select))
-        .map_err(|e| redact_sensitive_text(&e.to_string()))?;
-    let after_snap = mgr.snapshot();
-    let imported_profile_id = after_snap
-        .profiles
-        .iter()
-        .find(|p| !prev_ids.contains(&p.id))
-        .map(|p| p.id.clone())
-        .unwrap_or_else(|| after_snap.active_profile_id.clone());
-    if needs_local_only_sanitization(&report.config)
-        && mgr.active_profile_id() == imported_profile_id
-    {
-        enforce_android_local_only_config(&mut report.config);
-        let _ = mgr.persist_active_yaml(&report.config, None, None);
-    } else {
-        enforce_android_local_only_config(&mut report.config);
-    }
-    if !auto_select
-        && !prev_active_was_empty
-        && mgr.active_profile_id() != prev_active_id
-        && prev_ids.contains(&prev_active_id)
-        && let Ok(mut prev_cfg) = mgr.set_active_profile(&prev_active_id)
-    {
-        if needs_local_only_sanitization(&prev_cfg) {
-            enforce_android_local_only_config(&mut prev_cfg);
-            let _ = mgr.persist_active_yaml(&prev_cfg, None, None);
-        } else {
-            enforce_android_local_only_config(&mut prev_cfg);
+
+    let (report, imported_profile_id, imported_mode) = match kind {
+        ImportInputKind::HttpsSubscriptionUrl => {
+            let sub_name = derive_subscription_profile_name(raw_input, &normalized);
+            let should_activate = auto_select || prev_active_was_empty;
+            let mut prepared = temp_rt
+                .block_on(mgr.prepare_create_profile(
+                    CreateProfileSpec {
+                        name: sub_name,
+                        yaml: None,
+                        uris: None,
+                        subscription_url: Some(normalized.clone()),
+                        auto_update_interval_secs: Some(3600),
+                        activate: should_activate,
+                        strict_compat,
+                    },
+                    Some(state_dir),
+                    None,
+                ))
+                .map_err(|e| {
+                    redact_sensitive_text(&e.to_string()).replace(&normalized, "***REDACTED_URL***")
+                })?;
+
+            sanitize_android_prepared_yaml(&mut prepared.config, &mut prepared.yaml)?;
+
+            let imported_id = prepared.profile_id.clone();
+            let created_cfg = prepared.config.clone();
+            let compat = prepared.compatibility_report.clone();
+            let rule_sanitization = prepared.rule_sanitization.clone();
+            let created_mode = created_cfg.mode;
+            let committed_meta = mgr.commit_prepared_create(prepared).map_err(|e| {
+                redact_sensitive_text(&e.to_string()).replace(&normalized, "***REDACTED_URL***")
+            })?;
+
+            let skipped_unsupported = compat.skipped_proxies.clone();
+            let (added_nodes, report_cfg, selected_groups) = if should_activate {
+                let added: Vec<String> = created_cfg
+                    .proxies
+                    .iter()
+                    .map(|n| n.name().to_string())
+                    .collect();
+                (added, created_cfg, committed_meta.selected_groups)
+            } else {
+                let added: Vec<String> = created_cfg
+                    .proxies
+                    .iter()
+                    .map(|n| n.name().to_string())
+                    .collect();
+                let active_cfg = mgr
+                    .load_active_config()
+                    .map(|(c, _)| c)
+                    .unwrap_or(created_cfg);
+                let active_sel = mgr.active_selected_groups();
+                (added, active_cfg, active_sel)
+            };
+            let total_nodes = report_cfg.proxies.len();
+            let rep = NodeMutationReport {
+                input_kind: Some(ImportInputKind::HttpsSubscriptionUrl),
+                added_nodes,
+                updated_node: None,
+                removed_nodes: Vec::new(),
+                skipped_duplicates: 0,
+                skipped_unsupported,
+                rule_sanitization,
+                compatibility_report: Some(compat),
+                total_nodes,
+                selected_groups,
+                config: report_cfg,
+            };
+            (rep, imported_id, created_mode)
         }
-    }
+        ImportInputKind::ClashYaml => {
+            let sanitized_yaml = sanitize_yaml_dns_listen_for_android(&normalized);
+            let mut rep = temp_rt
+                .block_on(mgr.import_unified_input_with_compat(
+                    sanitized_yaml.as_ref(),
+                    None,
+                    deduplicate,
+                    auto_select,
+                    None,
+                    strict_compat,
+                ))
+                .map_err(|e| redact_sensitive_text(&e.to_string()))?;
+            enforce_android_local_only_config(&mut rep.config);
+            let after_snap = mgr.snapshot();
+            let imported_id = after_snap
+                .profiles
+                .iter()
+                .find(|p| !prev_ids.contains(&p.id))
+                .map(|p| p.id.clone())
+                .unwrap_or_else(|| after_snap.active_profile_id.clone());
+            let imported_mode = if imported_id == after_snap.active_profile_id {
+                rep.config.mode
+            } else {
+                mgr.load_profile_config_by_id(&imported_id)
+                    .map(|c| c.mode)
+                    .unwrap_or(rep.config.mode)
+            };
+            (rep, imported_id, imported_mode)
+        }
+        ImportInputKind::ShareUris | ImportInputKind::Base64UriList => {
+            let mut rep = temp_rt
+                .block_on(mgr.import_unified_input_with_compat(
+                    raw_input,
+                    None,
+                    deduplicate,
+                    auto_select,
+                    None,
+                    strict_compat,
+                ))
+                .map_err(|e| redact_sensitive_text(&e.to_string()))?;
+            if needs_local_only_sanitization(&rep.config) {
+                enforce_android_local_only_config(&mut rep.config);
+                let _ = mgr.persist_active_yaml(&rep.config, None, None);
+            } else {
+                enforce_android_local_only_config(&mut rep.config);
+            }
+            let imported_id = mgr.active_profile_id();
+            let imported_mode = rep.config.mode;
+            (rep, imported_id, imported_mode)
+        }
+    };
+
+    clear_offline_router_cache();
     let offline_eff = if mgr.active_profile_id() != imported_profile_id {
         mgr.load_active_config().ok().map(|(active_cfg, _)| {
             let sel = mgr.active_selected_groups();
@@ -1704,7 +2443,13 @@ pub fn android_import_unified_core(
     } else {
         None
     };
-    let mut out = build_android_mutation_json(&mgr, &report, false, offline_eff);
+    let mut out = build_android_mutation_json_with_mode(
+        &mgr,
+        &report,
+        false,
+        offline_eff,
+        Some(imported_mode),
+    );
     if let Some(obj) = out.as_object_mut() {
         obj.insert(
             "importedProfileId".to_string(),
@@ -2031,6 +2776,32 @@ pub extern "system" fn Java_io_github_rustclashlabs_rustclash_vpn_NativeBridge_n
             &payload,
             deduplicate == JNI_TRUE,
             auto_select == JNI_TRUE,
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_rustclashlabs_rustclash_vpn_NativeBridge_nativeImportUnifiedWithStrictJson<
+    'local,
+>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    state_dir_jstr: JString<'local>,
+    payload_jstr: JString<'local>,
+    deduplicate: jboolean,
+    auto_select: jboolean,
+    strict_compat: jboolean,
+) -> jstring {
+    ensure_tracing_initialized();
+    jni_json_guarded(env, |env| {
+        let dir = jstring_to_rust(env, &state_dir_jstr)?;
+        let payload = jstring_to_rust(env, &payload_jstr)?;
+        android_import_unified_with_strict_core(
+            Path::new(dir.trim()),
+            &payload,
+            deduplicate == JNI_TRUE,
+            auto_select == JNI_TRUE,
+            strict_compat == JNI_TRUE,
         )
     })
 }
@@ -2397,20 +3168,98 @@ pub fn android_set_routing_preset_core(
         let mgr = engine
             .ensure_profile_manager()
             .map_err(|e| redact_sensitive_text(&e.to_string()))?;
-        let (snap, mut cfg) = mgr
-            .apply_routing_preset(choice)
+        let eng_state_dir = engine_state_dir_opt(&engine);
+
+        // Phase 1 (Prepare — pure memory, ZERO disk/index writes): compute candidate config
+        // matching `ProfileManager::apply_routing_preset`, sanitize for Android local-only,
+        // and validate before touching disk.
+        let (mut candidate_cfg, _) = mgr
+            .load_active_config()
             .map_err(|e| redact_sensitive_text(&e.to_string()))?;
-        if needs_local_only_sanitization(&cfg) {
-            enforce_android_local_only_config(&mut cfg);
-            let _ = mgr.persist_active_yaml(&cfg, None, None);
-        } else {
-            enforce_android_local_only_config(&mut cfg);
+        let snap_before = mgr.snapshot();
+        let active_meta = snap_before
+            .profiles
+            .iter()
+            .find(|p| p.id == snap_before.active_profile_id);
+        let current_preset = active_meta
+            .and_then(|p| p.rule_preset)
+            .unwrap_or_else(|| classify_rule_preset(&candidate_cfg));
+        let backup = active_meta
+            .map(|p| p.custom_rules_backup.clone())
+            .unwrap_or_default();
+        let prev_sel = active_meta
+            .map(|p| p.selected_groups.clone())
+            .unwrap_or_default();
+
+        match choice {
+            RoutingPresetChoice::SmartCn => {
+                if candidate_cfg.proxy_groups.is_empty() {
+                    let mut proxies: Vec<String> = candidate_cfg
+                        .proxies
+                        .iter()
+                        .map(|n| n.name().to_string())
+                        .collect();
+                    proxies.push("DIRECT".to_string());
+                    candidate_cfg.proxy_groups.push(ProxyGroupConfig {
+                        name: "PROXY".to_string(),
+                        group_type: ProxyGroupType::Select,
+                        proxies,
+                        url: "http://www.gstatic.com/generate_204".to_string(),
+                        interval: 300,
+                        tolerance: 50,
+                        strategy: None,
+                    });
+                }
+                let primary = primary_proxy_group_for_config(&candidate_cfg);
+                candidate_cfg.mode = RunMode::Rule;
+                candidate_cfg.rules = ClashConfig::smart_cn_rules_for_group(&primary);
+                if candidate_cfg.dns.direct_nameserver.is_empty() {
+                    candidate_cfg.dns.direct_nameserver = default_smart_cn_direct_nameservers();
+                }
+            }
+            RoutingPresetChoice::Global => {
+                candidate_cfg.mode = RunMode::Global;
+            }
+            RoutingPresetChoice::Direct => {
+                candidate_cfg.mode = RunMode::Direct;
+            }
+            RoutingPresetChoice::Custom => {
+                candidate_cfg.mode = RunMode::Rule;
+                if current_preset == RulePreset::SmartCn && !backup.is_empty() {
+                    candidate_cfg.rules = backup;
+                }
+            }
         }
+        enforce_android_local_only_config(&mut candidate_cfg);
+        validate_profile_config_with_context(&candidate_cfg, &[], eng_state_dir.as_deref(), None)
+            .map_err(|e| redact_sensitive_text(&e.to_string()))?;
+        let candidate_sel = default_selected_groups_for_config(&candidate_cfg, &prev_sel);
+
+        // Phase 2: Activate live engine BEFORE writing disk or index.
+        let prev_live_snap = engine.config_snapshot();
+        let prev_live_sel = engine.router().manual_selections_snapshot();
         runtime
             .block_on(
-                engine.activate_profile_config_with_selections(cfg, Some(&snap.selected_groups)),
+                engine.activate_profile_config_with_selections(candidate_cfg, Some(&candidate_sel)),
             )
             .map_err(|e| redact_sensitive_text(&e.to_string()))?;
+
+        // Phase 3: Commit disk + index (rolling back live engine on disk error).
+        let (_, mut committed_cfg) = match mgr.apply_routing_preset(choice) {
+            Ok(res) => res,
+            Err(err) => {
+                let _ =
+                    runtime.block_on(engine.activate_profile_config_with_selections(
+                        prev_live_snap,
+                        Some(&prev_live_sel),
+                    ));
+                return Err(redact_sensitive_text(&err.to_string()));
+            }
+        };
+        if needs_local_only_sanitization(&committed_cfg) {
+            enforce_android_local_only_config(&mut committed_cfg);
+            let _ = mgr.persist_active_yaml(&committed_cfg, None, None);
+        }
         return android_node_manager_snapshot_core(state_dir);
     }
 
@@ -2425,6 +3274,7 @@ pub fn android_set_routing_preset_core(
             enforce_android_local_only_config(&mut cfg);
             let _ = mgr.persist_active_yaml(&cfg, None, None);
         }
+        clear_offline_router_cache();
     }
     android_node_manager_snapshot_core(state_dir)
 }
@@ -2450,23 +3300,60 @@ pub fn android_save_custom_rules_core(
     record_state_dir(state_dir);
     let rules = parse_custom_rules_input(rules_payload);
     if let Some((runtime, engine)) = live_runtime_and_engine() {
+        let cleaned: Vec<String> = rules
+            .into_iter()
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty())
+            .collect();
+        if cleaned.is_empty() {
+            return Err(
+                "custom rules list cannot be empty (include at least a final MATCH rule)"
+                    .to_string(),
+            );
+        }
+
         let mgr = engine
             .ensure_profile_manager()
             .map_err(|e| redact_sensitive_text(&e.to_string()))?;
-        let (snap, mut cfg) = mgr
-            .save_custom_rules(rules)
+        let eng_state_dir = engine_state_dir_opt(&engine);
+
+        // Phase 1 (Prepare — pure memory, ZERO disk/index writes).
+        let (mut candidate_cfg, _) = mgr
+            .load_active_config()
             .map_err(|e| redact_sensitive_text(&e.to_string()))?;
-        if needs_local_only_sanitization(&cfg) {
-            enforce_android_local_only_config(&mut cfg);
-            let _ = mgr.persist_active_yaml(&cfg, None, None);
-        } else {
-            enforce_android_local_only_config(&mut cfg);
-        }
+        candidate_cfg.mode = RunMode::Rule;
+        candidate_cfg.rules = cleaned.clone();
+        enforce_android_local_only_config(&mut candidate_cfg);
+        validate_profile_config_with_context(&candidate_cfg, &[], eng_state_dir.as_deref(), None)
+            .map_err(|e| redact_sensitive_text(&e.to_string()))?;
+        let candidate_sel =
+            default_selected_groups_for_config(&candidate_cfg, &mgr.active_selected_groups());
+
+        // Phase 2: Activate live engine BEFORE writing disk or index.
+        let prev_live_snap = engine.config_snapshot();
+        let prev_live_sel = engine.router().manual_selections_snapshot();
         runtime
             .block_on(
-                engine.activate_profile_config_with_selections(cfg, Some(&snap.selected_groups)),
+                engine.activate_profile_config_with_selections(candidate_cfg, Some(&candidate_sel)),
             )
             .map_err(|e| redact_sensitive_text(&e.to_string()))?;
+
+        // Phase 3: Commit disk + index (rolling back live engine on disk error).
+        let (_, mut committed_cfg) = match mgr.save_custom_rules(cleaned) {
+            Ok(res) => res,
+            Err(err) => {
+                let _ =
+                    runtime.block_on(engine.activate_profile_config_with_selections(
+                        prev_live_snap,
+                        Some(&prev_live_sel),
+                    ));
+                return Err(redact_sensitive_text(&err.to_string()));
+            }
+        };
+        if needs_local_only_sanitization(&committed_cfg) {
+            enforce_android_local_only_config(&mut committed_cfg);
+            let _ = mgr.persist_active_yaml(&committed_cfg, None, None);
+        }
         return android_node_manager_snapshot_core(state_dir);
     }
 
@@ -2481,6 +3368,7 @@ pub fn android_save_custom_rules_core(
             enforce_android_local_only_config(&mut cfg);
             let _ = mgr.persist_active_yaml(&cfg, None, None);
         }
+        clear_offline_router_cache();
     }
     android_node_manager_snapshot_core(state_dir)
 }
@@ -2702,7 +3590,7 @@ pub fn android_profiles_snapshot_core(state_dir: &Path) -> Result<serde_json::Va
             "vpnRunning": true,
             "demoActive": demo_active,
             "demo_mode": demo_active,
-            "profilesSnapshot": snap,
+            "profilesSnapshot": serialize_profiles_snapshot_json(&snap),
         }));
     }
     let mgr = ProfileManager::open_or_init(state_dir)
@@ -2713,11 +3601,12 @@ pub fn android_profiles_snapshot_core(state_dir: &Path) -> Result<serde_json::Va
         "vpnRunning": false,
         "demoActive": false,
         "demo_mode": false,
-        "profilesSnapshot": snap,
+        "profilesSnapshot": serialize_profiles_snapshot_json(&snap),
     }))
 }
 
-/// Switch active profile offline or live (preserving Android virtual TUN fd bridge).
+/// Switch active profile offline or live (2-phase atomic: Prepare -> Sanitize -> Activate -> Commit,
+/// preserving Android virtual TUN fd bridge with zero disk/index desync on failure).
 pub fn android_activate_profile_core(
     state_dir: &Path,
     profile_id: &str,
@@ -2727,32 +3616,67 @@ pub fn android_activate_profile_core(
         let mgr = engine
             .ensure_profile_manager()
             .map_err(|e| redact_sensitive_text(&e.to_string()))?;
-        let mut cfg = mgr
-            .set_active_profile(profile_id)
+        let eng_state_dir = engine_state_dir_opt(&engine);
+
+        // Phase 1 (Prepare — read with .yaml.bak recovery + validate, ZERO index mutation).
+        let mut prepared = mgr
+            .prepare_activate_profile(profile_id, eng_state_dir.as_deref(), None)
             .map_err(|e| redact_sensitive_text(&e.to_string()))?;
-        if needs_local_only_sanitization(&cfg) {
-            enforce_android_local_only_config(&mut cfg);
-            let _ = mgr.persist_active_yaml(&cfg, None, None);
-        } else {
-            enforce_android_local_only_config(&mut cfg);
-        }
-        let sel = mgr.active_selected_groups();
+        let needs_sanitize = needs_local_only_sanitization(&prepared.config);
+        enforce_android_local_only_config(&mut prepared.config);
+
+        // Phase 2: Activate live engine BEFORE committing active_profile_id to disk.
+        let prev_live_snap = engine.config_snapshot();
+        let prev_live_sel = engine.router().manual_selections_snapshot();
+        let sanitized_cfg = prepared.config.clone();
+        let selected_groups = prepared.selected_groups.clone();
         runtime
-            .block_on(engine.activate_profile_config_with_selections(cfg, Some(&sel)))
+            .block_on(engine.activate_profile_config_with_selections(
+                sanitized_cfg.clone(),
+                Some(&selected_groups),
+            ))
             .map_err(|e| redact_sensitive_text(&e.to_string()))?;
+
+        // Phase 3: Commit disk + index (rolling back live engine on disk error).
+        let commit_res = (|| -> Result<(), String> {
+            if needs_sanitize {
+                mgr.persist_profile_yaml(profile_id, &sanitized_cfg, None, Some(&selected_groups))
+                    .map_err(|e| redact_sensitive_text(&e.to_string()))?;
+            }
+            mgr.commit_prepared_activation(prepared)
+                .map_err(|e| redact_sensitive_text(&e.to_string()))?;
+            Ok(())
+        })();
+        if let Err(err) = commit_res {
+            let _ = runtime.block_on(
+                engine
+                    .activate_profile_config_with_selections(prev_live_snap, Some(&prev_live_sel)),
+            );
+            return Err(err);
+        }
         return android_profiles_snapshot_core(state_dir);
     }
     {
         let _offline_guard = OFFLINE_PROFILE_LOCK.lock();
         let mgr = ProfileManager::open_or_init(state_dir)
             .map_err(|e| redact_sensitive_text(&e.to_string()))?;
-        let mut cfg = mgr
-            .set_active_profile(profile_id)
+        let mut prepared = mgr
+            .prepare_activate_profile(profile_id, Some(state_dir), None)
             .map_err(|e| redact_sensitive_text(&e.to_string()))?;
-        if needs_local_only_sanitization(&cfg) {
-            enforce_android_local_only_config(&mut cfg);
-            let _ = mgr.persist_active_yaml(&cfg, None, None);
+        let needs_sanitize = needs_local_only_sanitization(&prepared.config);
+        enforce_android_local_only_config(&mut prepared.config);
+        if needs_sanitize {
+            mgr.persist_profile_yaml(
+                profile_id,
+                &prepared.config,
+                None,
+                Some(&prepared.selected_groups),
+            )
+            .map_err(|e| redact_sensitive_text(&e.to_string()))?;
         }
+        mgr.commit_prepared_activation(prepared)
+            .map_err(|e| redact_sensitive_text(&e.to_string()))?;
+        clear_offline_router_cache();
     }
     android_profiles_snapshot_core(state_dir)
 }
@@ -2786,77 +3710,197 @@ pub fn android_refresh_profile_core(
     state_dir: &Path,
     profile_id: &str,
 ) -> Result<serde_json::Value, String> {
+    android_refresh_profile_with_strict_core(state_dir, profile_id, false)
+}
+
+/// 2-phase transactional HTTPS subscription refresh with opt-in `strict_compat` enforcement,
+/// pre-commit Android local-only sanitization (single atomic disk write), and full
+/// `compatibilityReport` output.
+pub fn android_refresh_profile_with_strict_core(
+    state_dir: &Path,
+    profile_id: &str,
+    strict_compat: bool,
+) -> Result<serde_json::Value, String> {
     record_state_dir(state_dir);
     if let Some((runtime, engine)) = live_runtime_and_engine() {
         let mgr = engine
             .ensure_profile_manager()
             .map_err(|e| redact_sensitive_text(&e.to_string()))?;
-        let prev_cfg = mgr.load_profile_config_by_id(profile_id);
-        let (meta, mut cfg, is_active) = runtime
-            .block_on(mgr.refresh_subscription(profile_id))
-            .map_err(|e| redact_sensitive_text(&e.to_string()))?;
-        if needs_local_only_sanitization(&cfg) {
-            enforce_android_local_only_config(&mut cfg);
-            if is_active {
-                let _ = mgr.persist_active_yaml(&cfg, None, None);
+        let eng_state_dir = engine_state_dir_opt(&engine);
+
+        // Phase 1 (Prepare — pure memory, ZERO disk/index writes).
+        let mut prepared = match runtime.block_on(mgr.prepare_refresh_subscription(
+            profile_id,
+            strict_compat,
+            eng_state_dir.as_deref(),
+            None,
+        )) {
+            Ok(p) => p,
+            Err(err) => {
+                mgr.record_profile_error(profile_id, &err.to_string());
+                return Err(redact_sensitive_text(&err.to_string()));
             }
-        } else {
-            enforce_android_local_only_config(&mut cfg);
+        };
+
+        // Android local-only sanitization in memory BEFORE activating & committing.
+        if let Err(err) = sanitize_android_prepared_yaml(&mut prepared.config, &mut prepared.yaml) {
+            mgr.record_profile_error(profile_id, &err);
+            return Err(err);
         }
+
+        let is_active = mgr.active_profile_id() == profile_id;
+        let prev_live_snap = engine.config_snapshot();
+        let prev_live_sel = engine.router().manual_selections_snapshot();
+
+        // Phase 2: Activate live engine BEFORE committing disk + index.
+        if is_active
+            && !engine.demo_info().enabled
+            && let Err(err) = runtime.block_on(engine.activate_profile_config_with_selections(
+                prepared.config.clone(),
+                Some(&prepared.selected_groups),
+            ))
+        {
+            mgr.record_profile_error(profile_id, &err.to_string());
+            return Err(redact_sensitive_text(&err.to_string()));
+        }
+
+        let cfg = prepared.config.clone();
+        let compat = prepared.compatibility_report.clone();
+        let rule_sanitization = prepared.rule_sanitization.clone();
+        let prev_cfg = prepared.prev_config.clone();
+
+        // Phase 3: Single atomic disk + index commit (rolling back live engine on disk error).
+        let meta = match mgr.commit_prepared_refresh(prepared) {
+            Ok(m) => m,
+            Err(err) => {
+                if is_active && !engine.demo_info().enabled {
+                    let _ = runtime.block_on(engine.activate_profile_config_with_selections(
+                        prev_live_snap,
+                        Some(&prev_live_sel),
+                    ));
+                }
+                mgr.record_profile_error(profile_id, &err.to_string());
+                return Err(redact_sensitive_text(&err.to_string()));
+            }
+        };
+
         let diff_opt = prev_cfg
             .as_ref()
             .map(|prev| proxy_core::audit::diff_configs(prev, &cfg));
         let audit = proxy_core::audit::audit_config(&cfg);
-        if is_active && !engine.demo_info().enabled {
-            runtime
-                .block_on(
-                    engine
-                        .activate_profile_config_with_selections(cfg, Some(&meta.selected_groups)),
-                )
-                .map_err(|e| redact_sensitive_text(&e.to_string()))?;
+        let cfg_mode = cfg.mode;
+
+        engine.hub().push_log(
+            "info",
+            format!(
+                "Refreshed subscription '{}' ({} nodes, security grade {} {}/100)",
+                meta.name, meta.proxy_count, audit.grade, audit.score
+            ),
+        );
+        if let Some(warn_msg) = compat.warning_summary(cfg_mode) {
+            engine
+                .hub()
+                .push_log("warn", format!("[Profile '{}'] {warn_msg}", meta.name));
         }
+
+        let rule_sanitization_json = rule_sanitization
+            .as_ref()
+            .map(|r| build_rule_sanitization_json(r, cfg_mode));
+        let compatibility_report_json = build_compatibility_report_json(&compat, cfg_mode);
         let mut base = android_profiles_snapshot_core(state_dir)?;
         if let Some(obj) = base.as_object_mut() {
-            obj.insert("refreshedProfile".to_string(), serde_json::json!(meta));
+            obj.insert(
+                "refreshedProfile".to_string(),
+                serialize_profile_metadata_json(&meta),
+            );
             obj.insert("diff".to_string(), serde_json::json!(diff_opt));
             obj.insert("auditScore".to_string(), serde_json::json!(audit.score));
             obj.insert("auditGrade".to_string(), serde_json::json!(audit.grade));
+            obj.insert(
+                "skippedUnsupported".to_string(),
+                serde_json::json!(compat.skipped_proxies),
+            );
+            obj.insert(
+                "ruleSanitization".to_string(),
+                serde_json::json!(rule_sanitization_json),
+            );
+            obj.insert("compatibilityReport".to_string(), compatibility_report_json);
         }
         return Ok(base);
     }
 
-    let (meta, diff_opt, score, grade) = {
+    let (meta, diff_opt, score, grade, compat, rule_sanitization, cfg_mode) = {
         let _offline_guard = OFFLINE_PROFILE_LOCK.lock();
         let mgr = ProfileManager::open_or_init(state_dir)
             .map_err(|e| redact_sensitive_text(&e.to_string()))?;
-        let prev_cfg = mgr.load_profile_config_by_id(profile_id);
         let temp_rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| format!("Tokio init failed: {e}"))?;
-        let (meta, mut cfg, is_active) = temp_rt
-            .block_on(mgr.refresh_subscription(profile_id))
-            .map_err(|e| redact_sensitive_text(&e.to_string()))?;
-        if needs_local_only_sanitization(&cfg) {
-            enforce_android_local_only_config(&mut cfg);
-            if is_active {
-                let _ = mgr.persist_active_yaml(&cfg, None, None);
+        let mut prepared = match temp_rt.block_on(mgr.prepare_refresh_subscription(
+            profile_id,
+            strict_compat,
+            Some(state_dir),
+            None,
+        )) {
+            Ok(p) => p,
+            Err(err) => {
+                mgr.record_profile_error(profile_id, &err.to_string());
+                return Err(redact_sensitive_text(&err.to_string()));
             }
-        } else {
-            enforce_android_local_only_config(&mut cfg);
+        };
+        if let Err(err) = sanitize_android_prepared_yaml(&mut prepared.config, &mut prepared.yaml) {
+            mgr.record_profile_error(profile_id, &err);
+            return Err(err);
         }
+        let cfg = prepared.config.clone();
+        let compat = prepared.compatibility_report.clone();
+        let rule_sanitization = prepared.rule_sanitization.clone();
+        let prev_cfg = prepared.prev_config.clone();
+        let meta = match mgr.commit_prepared_refresh(prepared) {
+            Ok(m) => m,
+            Err(err) => {
+                mgr.record_profile_error(profile_id, &err.to_string());
+                return Err(redact_sensitive_text(&err.to_string()));
+            }
+        };
+        clear_offline_router_cache();
         let diff_opt = prev_cfg
             .as_ref()
             .map(|prev| proxy_core::audit::diff_configs(prev, &cfg));
         let audit = proxy_core::audit::audit_config(&cfg);
-        (meta, diff_opt, audit.score, audit.grade)
+        (
+            meta,
+            diff_opt,
+            audit.score,
+            audit.grade,
+            compat,
+            rule_sanitization,
+            cfg.mode,
+        )
     };
+    let rule_sanitization_json = rule_sanitization
+        .as_ref()
+        .map(|r| build_rule_sanitization_json(r, cfg_mode));
+    let compatibility_report_json = build_compatibility_report_json(&compat, cfg_mode);
     let mut base = android_profiles_snapshot_core(state_dir)?;
     if let Some(obj) = base.as_object_mut() {
-        obj.insert("refreshedProfile".to_string(), serde_json::json!(meta));
+        obj.insert(
+            "refreshedProfile".to_string(),
+            serialize_profile_metadata_json(&meta),
+        );
         obj.insert("diff".to_string(), serde_json::json!(diff_opt));
         obj.insert("auditScore".to_string(), serde_json::json!(score));
         obj.insert("auditGrade".to_string(), serde_json::json!(grade));
+        obj.insert(
+            "skippedUnsupported".to_string(),
+            serde_json::json!(compat.skipped_proxies),
+        );
+        obj.insert(
+            "ruleSanitization".to_string(),
+            serde_json::json!(rule_sanitization_json),
+        );
+        obj.insert("compatibilityReport".to_string(), compatibility_report_json);
     }
     Ok(base)
 }
@@ -2904,8 +3948,9 @@ pub fn android_get_active_yaml_core(state_dir: &Path) -> Result<serde_json::Valu
     }))
 }
 
-/// Save edited YAML into the active profile offline or live, safely restoring `***REDACTED***`
-/// node credentials from the existing active profile and preserving custom rules.
+/// Save edited YAML into the active profile offline or live (2-phase atomic: Prepare -> Sanitize ->
+/// Activate live -> Commit disk+index; safely restoring `***REDACTED***` node credentials with zero
+/// disk write if validation or live activation fails).
 pub fn android_save_active_yaml_core(
     state_dir: &Path,
     yaml_text: &str,
@@ -2915,28 +3960,37 @@ pub fn android_save_active_yaml_core(
         let mgr = engine
             .ensure_profile_manager()
             .map_err(|e| redact_sensitive_text(&e.to_string()))?;
-        let (prev_disk_cfg, _) = mgr
-            .load_active_config()
-            .map_err(|e| redact_sensitive_text(&e.to_string()))?;
-        let mut parsed = ClashConfig::from_yaml_str_unchecked(yaml_text)
-            .map_err(|e| redact_sensitive_text(&e.to_string()))?;
-        parsed.restore_redacted_from(&prev_disk_cfg);
-        let needs_sanitize = needs_local_only_sanitization(&parsed);
-        enforce_android_local_only_config(&mut parsed);
-        let raw_override = if yaml_text.contains(REDACTED_SECRET)
-            || needs_sanitize
-            || yaml_mentions_listener_exposure(yaml_text)
-        {
-            None
-        } else {
-            Some(yaml_text)
-        };
-        let sel = mgr
-            .persist_active_yaml(&parsed, raw_override, None)
-            .map_err(|e| redact_sensitive_text(&e.to_string()))?;
+        let active_id = mgr.active_profile_id();
+        let eng_state_dir = engine_state_dir_opt(&engine);
+        let prev_live_snap = engine.config_snapshot();
+        let prev_live_sel = engine.router().manual_selections_snapshot();
+
+        // Phase 1 (Prepare — pure memory, ZERO disk/index writes).
+        let prepared = prepare_android_yaml_update(
+            &mgr,
+            &active_id,
+            yaml_text,
+            Some(&prev_live_snap),
+            eng_state_dir.as_deref(),
+        )?;
+
+        // Phase 2: Activate live engine BEFORE writing disk or index.
         runtime
-            .block_on(engine.activate_profile_config_with_selections(parsed, Some(&sel)))
+            .block_on(engine.activate_profile_config_with_selections(
+                prepared.config.clone(),
+                Some(&prepared.selected_groups),
+            ))
             .map_err(|e| redact_sensitive_text(&e.to_string()))?;
+
+        // Phase 3: Commit disk + index (rolling back live engine on disk error).
+        let live_sel = engine.router().manual_selections_snapshot();
+        if let Err(err) = mgr.commit_prepared_yaml_update(prepared, Some(&live_sel)) {
+            let _ = runtime.block_on(
+                engine
+                    .activate_profile_config_with_selections(prev_live_snap, Some(&prev_live_sel)),
+            );
+            return Err(redact_sensitive_text(&err.to_string()));
+        }
         return android_node_manager_snapshot_core(state_dir);
     }
 
@@ -2944,25 +3998,13 @@ pub fn android_save_active_yaml_core(
         let _offline_guard = OFFLINE_PROFILE_LOCK.lock();
         let mgr = ProfileManager::open_or_init(state_dir)
             .map_err(|e| redact_sensitive_text(&e.to_string()))?;
-        let (prev_disk_cfg, _) = mgr
-            .load_active_config()
-            .map_err(|e| redact_sensitive_text(&e.to_string()))?;
-        let mut parsed = ClashConfig::from_yaml_str_unchecked(yaml_text)
-            .map_err(|e| redact_sensitive_text(&e.to_string()))?;
-        parsed.restore_redacted_from(&prev_disk_cfg);
-        let needs_sanitize = needs_local_only_sanitization(&parsed);
-        enforce_android_local_only_config(&mut parsed);
-        let raw_override = if yaml_text.contains(REDACTED_SECRET)
-            || needs_sanitize
-            || yaml_mentions_listener_exposure(yaml_text)
-        {
-            None
-        } else {
-            Some(yaml_text)
-        };
+        let active_id = mgr.active_profile_id();
+        let prepared =
+            prepare_android_yaml_update(&mgr, &active_id, yaml_text, None, Some(state_dir))?;
         let _ = mgr
-            .persist_active_yaml(&parsed, raw_override, None)
+            .commit_prepared_yaml_update(prepared, None)
             .map_err(|e| redact_sensitive_text(&e.to_string()))?;
+        clear_offline_router_cache();
     }
     android_node_manager_snapshot_core(state_dir)
 }
@@ -3193,6 +4235,28 @@ pub extern "system" fn Java_io_github_rustclashlabs_rustclash_vpn_NativeBridge_n
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_rustclashlabs_rustclash_vpn_NativeBridge_nativeRefreshProfileWithStrictJson<
+    'local,
+>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    state_dir_jstr: JString<'local>,
+    profile_id_jstr: JString<'local>,
+    strict_compat: jboolean,
+) -> jstring {
+    jni_json_guarded(env, |env| {
+        ensure_tracing_initialized();
+        let dir = jstring_to_rust(env, &state_dir_jstr)?;
+        let id = jstring_to_rust(env, &profile_id_jstr)?;
+        android_refresh_profile_with_strict_core(
+            Path::new(dir.trim()),
+            id.trim(),
+            strict_compat == JNI_TRUE,
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_rustclashlabs_rustclash_vpn_NativeBridge_nativeGetActiveYamlJson<
     'local,
 >(
@@ -3285,8 +4349,8 @@ pub fn android_update_profile_settings_core(
         return Ok(serde_json::json!({
             "ok": true,
             "vpnRunning": true,
-            "profile": meta,
-            "profilesSnapshot": mgr.snapshot(),
+            "profile": serialize_profile_metadata_json(&meta),
+            "profilesSnapshot": serialize_profiles_snapshot_json(&mgr.snapshot()),
         }));
     }
 
@@ -3299,8 +4363,8 @@ pub fn android_update_profile_settings_core(
     Ok(serde_json::json!({
         "ok": true,
         "vpnRunning": false,
-        "profile": meta,
-        "profilesSnapshot": mgr.snapshot(),
+        "profile": serialize_profile_metadata_json(&meta),
+        "profilesSnapshot": serialize_profiles_snapshot_json(&mgr.snapshot()),
     }))
 }
 
@@ -3400,6 +4464,13 @@ fn build_redacted_active_profile_summary(
                 "manualProxyCount": meta.manual_proxy_count,
                 "groupCount": meta.group_count,
                 "ruleCount": meta.rule_count,
+                "lastSkippedCount": meta.last_skipped_count,
+                "lastFilteredRuleCount": meta.last_filtered_rule_count,
+                "lastEmptiedGroupCount": meta.last_emptied_group_count,
+                "lastPrunedProviderCount": meta.last_pruned_provider_count,
+                "lastRewrittenRuleCount": meta.last_rewritten_rule_count,
+                "lastDowngradedGroupCount": meta.last_downgraded_group_count,
+                "matchOnlyFallbackTarget": meta.match_only_fallback_target,
                 "autoUpdateIntervalSecs": meta.auto_update_interval_secs,
                 "lastUpdatedMs": meta.last_updated_ms,
                 "subscriptionHost": subscription_host,
@@ -3844,11 +4915,13 @@ pub fn android_collect_debug_snapshot_window_core(
                         b.rx_bytes(),
                         b.tx_bytes(),
                         b.tx_write_drops(),
+                        b.is_rx_alive(),
+                        b.last_rx_error(),
                     )
                 })
-                .unwrap_or((0, 0, 0, 0, 0));
+                .unwrap_or((0, 0, 0, 0, 0, false, None));
             #[cfg(not(unix))]
-            let tun_stats = (0u64, 0u64, 0u64, 0u64, 0u64);
+            let tun_stats = (0u64, 0u64, 0u64, 0u64, 0u64, false, None::<String>);
             (
                 Arc::clone(&rt.engine),
                 tun_stats,
@@ -3865,7 +4938,7 @@ pub fn android_collect_debug_snapshot_window_core(
 
     if let Some((
         engine,
-        (rx_pkts, tx_pkts, rx_bytes, tx_bytes, tx_write_drops),
+        (rx_pkts, tx_pkts, rx_bytes, tx_bytes, tx_write_drops, tun_rx_alive, tun_last_rx_err),
         prot_tcp,
         prot_udp,
         prot_fail,
@@ -4004,6 +5077,8 @@ pub fn android_collect_debug_snapshot_window_core(
                 "ringEvictedInWindow": conns_meta.ring_evicted_in_window,
             },
             "tun": {
+                "rxAlive": tun_rx_alive,
+                "lastRxError": tun_last_rx_err,
                 "rxPackets": rx_pkts,
                 "txPackets": tx_pkts,
                 "rxBytes": rx_bytes,
@@ -6036,5 +7111,892 @@ rules:
             assert_eq!(entry["network"], "tcp");
             assert_eq!(entry["destinationPort"], 7);
         }
+    }
+
+    fn spawn_test_http_sub_server(
+        body_slot: Arc<Mutex<String>>,
+    ) -> (
+        std::net::SocketAddr,
+        tokio::runtime::Runtime,
+        tokio::sync::watch::Sender<bool>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build sub server tokio rt");
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let addr = rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind local sub server");
+            let local_addr = listener.local_addr().expect("sub server local_addr");
+            let mut stop_loop = stop_rx;
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = stop_loop.changed() => break,
+                        acc = listener.accept() => {
+                            let Ok((mut sock, _)) = acc else { break };
+                            let body = body_slot.lock().clone();
+                            tokio::spawn(async move {
+                                let mut req = [0u8; 1024];
+                                let _ = sock.read(&mut req).await;
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/yaml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = sock.write_all(resp.as_bytes()).await;
+                            });
+                        }
+                    }
+                }
+            });
+            local_addr
+        });
+        (addr, rt, stop_tx)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn android_status_json_exposes_tun_liveness_handle_drops_protect_failures_and_passive_health() {
+        let _test_guard = UNIT_TEST_LOCK.lock();
+        let _ = stop_android_vpn_core();
+
+        // 0. Disconnected runtime reports tunAlive=false & zeroed health fields.
+        let idle = android_status_json_core();
+        assert_eq!(idle["running"], false);
+        assert_eq!(idle["tunAlive"], false);
+        assert!(idle["tunLastError"].is_null());
+        assert_eq!(idle["lastNetworkHandle"], 0);
+        assert_eq!(idle["txWriteDrops"], 0);
+        assert_eq!(idle["protectFailures"], 0);
+
+        // 1. Unit-verify DnsErrorRollingWindow rolling accumulation and 120s decay.
+        let mut dns_win = DnsErrorRollingWindow::new();
+        assert_eq!(dns_win.record_and_recent_total(1_000, 0), 0);
+        assert_eq!(dns_win.record_and_recent_total(1_005, 3), 3);
+        assert_eq!(dns_win.record_and_recent_total(1_060, 5), 5);
+        assert_eq!(dns_win.record_and_recent_total(1_125, 5), 2);
+        assert_eq!(dns_win.record_and_recent_total(1_200, 5), 0);
+
+        // 2. Start live VPN with real socketpair TUN fd and a protector that can fail on demand.
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rustclash-jni-status-health-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create temp state dir");
+        let mut fds = [-1i32; 2];
+        let mut rc =
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, fds.as_mut_ptr()) };
+        if rc != 0 {
+            rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) };
+        }
+        assert_eq!(rc, 0, "socketpair must succeed");
+        let tun_owned = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let peer_fd = fds[1];
+
+        let fail_protect = Arc::new(AtomicBool::new(false));
+        let fail_flag_cb = Arc::clone(&fail_protect);
+        let protector = Arc::new(CallbackSocketProtector::new_unix(
+            "unit-status-health-protect",
+            true,
+            move |_fd| {
+                if fail_flag_cb.load(Ordering::Acquire) {
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "simulated protect failure",
+                    ))
+                } else {
+                    Ok(())
+                }
+            },
+        ));
+
+        let started = start_android_vpn_with_options(
+            Some(tun_owned),
+            Some(&tmp_dir),
+            "",
+            false,
+            true,
+            protector,
+        )
+        .expect("start_android_vpn_with_options");
+        assert_eq!(started["ok"], true);
+
+        // Record network handle, a protect failure, passive direct/proxy attempts & failures, and DNS query.
+        let _ = notify_android_network_changed_with_caps_core(9163, true, true);
+        fail_protect.store(true, Ordering::Release);
+        let bind_err = proxy_core::platform::socket_protect::protected_udp_bind(
+            std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            None,
+        );
+        assert!(
+            bind_err.is_err(),
+            "simulated protect failure must fail bind"
+        );
+        fail_protect.store(false, Ordering::Release);
+
+        {
+            let (runtime, engine) = live_runtime_and_engine().expect("live engine");
+            let hub = engine.hub();
+            let direct_target =
+                proxy_core::addr::TargetAddr::new_domain("direct.example.test", 443).unwrap();
+            let dg_ok = hub.register_connection_guard(
+                "TUN(smoltcp)",
+                "tcp",
+                None,
+                &direct_target,
+                None,
+                "MATCH",
+                "",
+                vec!["DIRECT".to_string()],
+            );
+            dg_ok.mark_established();
+            drop(dg_ok);
+
+            let dg_fail = hub.register_connection_guard(
+                "TUN(smoltcp)",
+                "tcp",
+                None,
+                &direct_target,
+                None,
+                "MATCH",
+                "",
+                vec!["DIRECT".to_string()],
+            );
+            dg_fail.record_failed("connection refused");
+
+            let proxy_target =
+                proxy_core::addr::TargetAddr::new_domain("proxy.example.test", 443).unwrap();
+            let pg_ok = hub.register_connection_guard(
+                "TUN(smoltcp)",
+                "tcp",
+                None,
+                &proxy_target,
+                None,
+                "MATCH",
+                "",
+                vec!["Node-HK".to_string(), "PROXY".to_string()],
+            );
+            pg_ok.mark_established();
+            drop(pg_ok);
+
+            for _ in 0..3 {
+                let pg_fail = hub.register_connection_guard(
+                    "TUN(smoltcp)",
+                    "tcp",
+                    None,
+                    &proxy_target,
+                    None,
+                    "MATCH",
+                    "",
+                    vec!["Node-HK".to_string(), "PROXY".to_string()],
+                );
+                pg_fail.record_failed("upstream handshake timeout");
+            }
+
+            let dns_q = proxy_core::dns::wire::build_dns_query(
+                0x2233,
+                "status-check.example.test",
+                proxy_core::dns::wire::QTYPE_A,
+            );
+            let _ = runtime.block_on(engine.router().dns().handle_dns_packet(&dns_q));
+        }
+
+        let live = android_status_json_core();
+        assert_eq!(live["running"], true);
+        assert_eq!(live["tunAlive"], true);
+        assert!(live["tunLastError"].is_null());
+        assert!(
+            live.get("lastRxError").is_none(),
+            "healthy status must omit lastRxError so Android optString never sees literal 'null'"
+        );
+        assert_eq!(live["lastNetworkHandle"], 9163);
+        assert_eq!(live["txWriteDrops"], 0);
+        assert!(
+            live["protectFailures"].as_u64().unwrap_or(0) >= 1,
+            "protectFailures must report simulated failure: {live}"
+        );
+
+        let ph = &live["passiveHealth"];
+        assert_eq!(ph["windowSecs"], 120);
+        assert!(ph["directAttempts"].as_u64().unwrap_or(0) >= 2);
+        assert!(ph["directFailures"].as_u64().unwrap_or(0) >= 1);
+        assert!(ph["consecutiveDirectFailures"].as_u64().unwrap_or(0) >= 1);
+        assert!(ph["lastDirectSuccessUnixMs"].as_u64().is_some());
+        assert!(ph["proxyAttempts"].as_u64().unwrap_or(0) >= 4);
+        assert!(ph["proxyFailures"].as_u64().unwrap_or(0) >= 3);
+        assert!(ph["consecutiveProxyFailures"].as_u64().unwrap_or(0) >= 3);
+        assert!(ph["lastProxySuccessUnixMs"].as_u64().is_some());
+        assert!(ph["dnsQueries"].as_u64().unwrap_or(0) >= 1);
+        assert!(ph["dnsErrors"].as_u64().is_some());
+        assert!(ph["recentDnsFailures"].as_u64().is_some());
+
+        // 3. Close peer end of TUN socketpair so rx_thread exits on EOF -> tunAlive flips to false!
+        unsafe {
+            libc::close(peer_fd);
+        }
+        let mut saw_dead = None;
+        for _ in 0..40 {
+            let st = android_status_json_core();
+            if st["tunAlive"] == false {
+                saw_dead = Some(st);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let dead = saw_dead.expect("closing peer TUN fd must flip tunAlive to false");
+        let err_str = dead["tunLastError"]
+            .as_str()
+            .expect("tunLastError must contain descriptive reason");
+        assert!(
+            err_str.contains("EOF") || err_str.contains("POLLHUP") || err_str.contains("TUN rx"),
+            "unexpected tunLastError: {err_str}"
+        );
+        assert_eq!(dead["lastRxError"], dead["tunLastError"]);
+
+        assert!(stop_android_vpn_core());
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn transactional_refresh_and_save_yaml_leave_disk_and_index_untouched_when_live_activation_fails()
+     {
+        let _test_guard = UNIT_TEST_LOCK.lock();
+        let _ = stop_android_vpn_core();
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("rustclash-jni-tx-atomic-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).expect("create temp state dir");
+
+        let sub_yaml_v1 = r#"
+mixed-port: 0
+allow-lan: true
+bind-address: "*"
+external-controller: 0.0.0.0:9090
+mode: rule
+dns:
+  enable: true
+  listen: 0.0.0.0:5353
+proxies:
+  - name: "SubNode-V1"
+    type: socks5
+    server: 127.0.0.1
+    port: 11081
+proxy-groups:
+  - name: "PROXY"
+    type: select
+    proxies:
+      - "SubNode-V1"
+      - "DIRECT"
+rules:
+  - "DOMAIN-SUFFIX,v1.example,PROXY"
+  - "MATCH,DIRECT"
+"#;
+        let sub_yaml_v2 = r#"
+mixed-port: 0
+allow-lan: false
+mode: rule
+dns:
+  enable: true
+  listen: 127.0.0.1:0
+proxies:
+  - name: "SubNode-V2"
+    type: socks5
+    server: 127.0.0.1
+    port: 11082
+  - name: "SubNode-V3"
+    type: socks5
+    server: 127.0.0.1
+    port: 11083
+proxy-groups:
+  - name: "PROXY"
+    type: select
+    proxies:
+      - "SubNode-V2"
+      - "SubNode-V3"
+      - "DIRECT"
+rules:
+  - "DOMAIN-SUFFIX,v2.example,PROXY"
+  - "MATCH,DIRECT"
+"#;
+
+        let body_slot = Arc::new(Mutex::new(sub_yaml_v1.to_string()));
+        let (sub_addr, sub_rt, sub_stop) = spawn_test_http_sub_server(Arc::clone(&body_slot));
+        let sub_url = format!("http://{sub_addr}/sub.yaml");
+
+        // 1. Import subscription v1 offline and verify pre-commit Android local-only sanitization.
+        let imp = android_import_unified_core(&tmp_dir, &sub_url, true, true)
+            .expect("import v1 subscription");
+        assert_eq!(imp["ok"], true);
+        let sub_id = imp["importedProfileId"]
+            .as_str()
+            .expect("importedProfileId")
+            .to_string();
+
+        let yaml_path = tmp_dir.join("profiles").join(format!("{sub_id}.yaml"));
+        let index_path = tmp_dir.join("profiles").join("profiles_index.json");
+        let disk_yaml_v1 = std::fs::read_to_string(&yaml_path).expect("read v1 disk yaml");
+        let parsed_v1 = ClashConfig::from_yaml_str(&disk_yaml_v1).expect("parse v1 disk yaml");
+        assert!(
+            !needs_local_only_sanitization(&parsed_v1),
+            "imported subscription disk YAML must be sanitized to local-only before commit: {disk_yaml_v1}"
+        );
+
+        // Also import a second inactive local YAML profile so we can test activate rollback too.
+        let second_yaml = r#"
+mixed-port: 0
+mode: rule
+proxies:
+  - name: "Backup-Node"
+    type: socks5
+    server: 127.0.0.1
+    port: 11099
+proxy-groups:
+  - name: "PROXY"
+    type: select
+    proxies: ["Backup-Node", "DIRECT"]
+rules:
+  - "MATCH,PROXY"
+"#;
+        let second_imp = android_import_unified_core(&tmp_dir, second_yaml, true, false)
+            .expect("import inactive second profile");
+        let second_id = second_imp["importedProfileId"]
+            .as_str()
+            .expect("second profile id")
+            .to_string();
+        assert_ne!(second_id, sub_id);
+
+        // 2. Start live VPN on active subscription v1.
+        let protector = Arc::new(CallbackSocketProtector::counting("unit-tx-atomic", false));
+        let started = start_android_vpn_with_options(
+            #[cfg(unix)]
+            None,
+            Some(&tmp_dir),
+            "",
+            false,
+            false,
+            protector,
+        )
+        .expect("start live VPN");
+        assert_eq!(started["ok"], true);
+
+        let yaml_bytes_before = std::fs::read(&yaml_path).expect("read yaml bytes before");
+        let index_bytes_before = std::fs::read(&index_path).expect("read index bytes before");
+
+        // 3a. Invalid YAML save fails in Phase 1 with ZERO disk writes.
+        let bad_save =
+            android_save_active_yaml_core(&tmp_dir, "proxies: [not-valid\nrules:\n  - BAD");
+        assert!(bad_save.is_err());
+        assert_eq!(std::fs::read(&yaml_path).unwrap(), yaml_bytes_before);
+        assert_eq!(std::fs::read(&index_path).unwrap(), index_bytes_before);
+
+        // 3b. Force Phase 2 live engine activation failure by shutting down the live ProxyEngine
+        //     while keeping ANDROID_RUNTIME installed; Phase 1 prepare passes for valid payloads,
+        //     then Phase 2 fails deterministically -> disk YAML & profiles_index.json stay untouched!
+        {
+            let (_, engine) = live_runtime_and_engine().expect("live engine");
+            engine.shutdown();
+        }
+
+        let valid_edited_yaml = sub_yaml_v2;
+        let save_err = android_save_active_yaml_core(&tmp_dir, valid_edited_yaml)
+            .expect_err("live save_active_yaml must fail when engine activation fails");
+        assert!(
+            save_err.contains("shutting down"),
+            "unexpected save error: {save_err}"
+        );
+        assert_eq!(
+            std::fs::read(&yaml_path).unwrap(),
+            yaml_bytes_before,
+            "failed live save_active_yaml must NOT modify disk YAML"
+        );
+        assert_eq!(
+            std::fs::read(&index_path).unwrap(),
+            index_bytes_before,
+            "failed live save_active_yaml must NOT modify profiles_index.json"
+        );
+
+        let preset_err = android_set_routing_preset_core(&tmp_dir, "global")
+            .expect_err("live set_routing_preset must fail when engine activation fails");
+        assert!(preset_err.contains("shutting down"));
+        assert_eq!(std::fs::read(&yaml_path).unwrap(), yaml_bytes_before);
+        assert_eq!(std::fs::read(&index_path).unwrap(), index_bytes_before);
+
+        let rules_err =
+            android_save_custom_rules_core(&tmp_dir, "DOMAIN-SUFFIX,x.test,DIRECT\nMATCH,DIRECT")
+                .expect_err("live save_custom_rules must fail when engine activation fails");
+        assert!(rules_err.contains("shutting down"));
+        assert_eq!(std::fs::read(&yaml_path).unwrap(), yaml_bytes_before);
+        assert_eq!(std::fs::read(&index_path).unwrap(), index_bytes_before);
+
+        let act_err = android_activate_profile_core(&tmp_dir, &second_id)
+            .expect_err("live activate_profile must fail when engine activation fails");
+        assert!(act_err.contains("shutting down"));
+        assert_eq!(std::fs::read(&index_path).unwrap(), index_bytes_before);
+
+        // 3c. Point subscription server to valid v2 YAML, refresh -> Phase 2 fails!
+        //     Disk YAML MUST remain v1 byte-for-byte, proxy_count stays 1, AND last_error is recorded!
+        *body_slot.lock() = sub_yaml_v2.to_string();
+        let refresh_err = android_refresh_profile_core(&tmp_dir, &sub_id)
+            .expect_err("live refresh must fail when engine activation fails");
+        assert!(
+            refresh_err.contains("shutting down"),
+            "unexpected refresh error: {refresh_err}"
+        );
+        assert_eq!(
+            std::fs::read(&yaml_path).unwrap(),
+            yaml_bytes_before,
+            "failed live refresh must leave v1 disk YAML byte-for-byte untouched"
+        );
+
+        let snap_after = android_profiles_snapshot_core(&tmp_dir).expect("profiles snapshot");
+        let prof_after = snap_after["profilesSnapshot"]["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == sub_id)
+            .expect("subscription profile present");
+        assert_eq!(
+            prof_after["proxy_count"], 1,
+            "failed refresh must not overwrite proxy_count on disk index"
+        );
+        assert!(
+            prof_after["last_error"]
+                .as_str()
+                .is_some_and(|e| e.contains("shutting down")),
+            "failed refresh must preserve descriptive last_error: {prof_after}"
+        );
+
+        assert!(stop_android_vpn_core());
+        let _ = sub_stop.send(true);
+        sub_rt.shutdown_timeout(Duration::from_millis(200));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn strict_compat_rejects_incompatible_yaml_emptied_groups_mrs_providers_and_relay_downgrades() {
+        let _test_guard = UNIT_TEST_LOCK.lock();
+        let _ = stop_android_vpn_core();
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rustclash-jni-strict-compat-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create temp state dir");
+
+        // Seed a clean baseline profile first.
+        let clean_yaml = r#"
+mixed-port: 0
+mode: rule
+proxies:
+  - name: "Clean-Node"
+    type: socks5
+    server: 127.0.0.1
+    port: 11080
+proxy-groups:
+  - name: "PROXY"
+    type: select
+    proxies: ["Clean-Node", "DIRECT"]
+rules:
+  - "DOMAIN-SUFFIX,clean.example,PROXY"
+  - "MATCH,DIRECT"
+"#;
+        let base_imp =
+            android_import_unified_with_strict_core(&tmp_dir, clean_yaml, true, true, true)
+                .expect("clean YAML must pass strictCompat=true");
+        assert_eq!(base_imp["ok"], true);
+        let active_id = base_imp["activeProfileId"].as_str().unwrap().to_string();
+        let active_yaml_path = tmp_dir.join("profiles").join(format!("{active_id}.yaml"));
+        let baseline_bytes = std::fs::read(&active_yaml_path).expect("read baseline yaml");
+
+        let strict_cases = [
+            (
+                "unsupported proxy",
+                r#"
+proxies:
+  - name: "Good"
+    type: socks5
+    server: 127.0.0.1
+    port: 11080
+  - name: "Bad-Snell"
+    type: snell
+    server: 127.0.0.1
+    port: 11081
+    psk: "secret"
+proxy-groups:
+  - name: "PROXY"
+    type: select
+    proxies: ["Good"]
+rules:
+  - "MATCH,PROXY"
+"#,
+            ),
+            (
+                "emptied group",
+                r#"
+proxies:
+  - name: "HK-01"
+    type: socks5
+    server: 127.0.0.1
+    port: 11080
+proxy-groups:
+  - name: "PROXY"
+    type: select
+    proxies: ["HK-01", "US-Empty"]
+  - name: "US-Empty"
+    type: select
+    include-all: true
+    filter: "^US-"
+rules:
+  - "MATCH,PROXY"
+"#,
+            ),
+            (
+                "pruned mrs rule-provider",
+                r#"
+proxies:
+  - name: "HK-01"
+    type: socks5
+    server: 127.0.0.1
+    port: 11080
+proxy-groups:
+  - name: "PROXY"
+    type: select
+    proxies: ["HK-01"]
+rule-providers:
+  ads-mrs:
+    type: http
+    behavior: domain
+    format: mrs
+    url: "https://example.com/ads.mrs"
+rules:
+  - "RULE-SET,ads-mrs,REJECT"
+  - "MATCH,PROXY"
+"#,
+            ),
+            (
+                "downgraded relay group",
+                r#"
+proxies:
+  - name: "Hop-1"
+    type: socks5
+    server: 127.0.0.1
+    port: 11080
+  - name: "Hop-2"
+    type: socks5
+    server: 127.0.0.1
+    port: 11081
+proxy-groups:
+  - name: "Chain"
+    type: relay
+    proxies: ["Hop-1", "Hop-2"]
+rules:
+  - "MATCH,Chain"
+"#,
+            ),
+        ];
+
+        for (label, yaml) in strict_cases {
+            let err = android_import_unified_with_strict_core(&tmp_dir, yaml, true, true, true)
+                .expect_err(&format!("strictCompat=true must reject {label}"));
+            assert!(
+                err.to_ascii_lowercase().contains("strict"),
+                "expected strict compatibility error for {label}, got: {err}"
+            );
+            assert_eq!(
+                std::fs::read(&active_yaml_path).unwrap(),
+                baseline_bytes,
+                "rejected strict import ({label}) must leave disk YAML untouched"
+            );
+        }
+
+        // Now verify strictCompat=true on HTTPS subscription refresh leaves v1 disk untouched and records last_error.
+        let body_slot = Arc::new(Mutex::new(clean_yaml.to_string()));
+        let (sub_addr, sub_rt, sub_stop) = spawn_test_http_sub_server(Arc::clone(&body_slot));
+        let sub_url = format!("http://{sub_addr}/strict-sub.yaml");
+        let sub_imp = android_import_unified_with_strict_core(&tmp_dir, &sub_url, true, true, true)
+            .expect("clean subscription import with strictCompat=true");
+        let sub_id = sub_imp["importedProfileId"].as_str().unwrap().to_string();
+        let sub_yaml_path = tmp_dir.join("profiles").join(format!("{sub_id}.yaml"));
+        let sub_v1_bytes = std::fs::read(&sub_yaml_path).expect("read sub v1 yaml");
+
+        let incompat_sub_yaml = r#"
+proxies:
+  - name: "Valid-HK"
+    type: socks5
+    server: 127.0.0.1
+    port: 11080
+  - name: "Unsupported-Snell"
+    type: snell
+    server: 127.0.0.1
+    port: 11081
+    psk: "secret"
+proxy-groups:
+  - name: "PROXY"
+    type: select
+    proxies: ["Valid-HK", "Chain-Relay", "US-Only"]
+  - name: "Chain-Relay"
+    type: relay
+    proxies: ["Valid-HK"]
+  - name: "US-Only"
+    type: select
+    proxies: ["Unsupported-Snell"]
+rule-providers:
+  mrs-block:
+    type: http
+    behavior: domain
+    format: mrs
+    url: "https://example.com/block.mrs"
+rules:
+  - "RULE-SET,mrs-block,REJECT"
+  - "DOMAIN-SUFFIX,snell-only.example,Unsupported-Snell"
+  - "UNSUPPORTED-RULE-KIND,foo,PROXY"
+  - "MATCH,PROXY"
+"#;
+        *body_slot.lock() = incompat_sub_yaml.to_string();
+
+        let ref_err = android_refresh_profile_with_strict_core(&tmp_dir, &sub_id, true)
+            .expect_err("strictCompat=true refresh must reject incompatible subscription");
+        assert!(
+            ref_err.to_ascii_lowercase().contains("strict"),
+            "unexpected strict refresh error: {ref_err}"
+        );
+        assert_eq!(
+            std::fs::read(&sub_yaml_path).unwrap(),
+            sub_v1_bytes,
+            "strict refresh failure must leave disk YAML untouched"
+        );
+        let snap_err = android_profiles_snapshot_core(&tmp_dir).expect("snapshot after strict err");
+        let prof_err = snap_err["profilesSnapshot"]["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == sub_id)
+            .expect("sub profile present");
+        assert!(
+            prof_err["last_error"]
+                .as_str()
+                .is_some_and(|e| e.to_ascii_lowercase().contains("strict")),
+            "strict refresh failure must persist last_error: {prof_err}"
+        );
+
+        // Same payload with strictCompat=false succeeds, clears last_error, emits full compatibilityReport & counters!
+        let ref_ok = android_refresh_profile_with_strict_core(&tmp_dir, &sub_id, false)
+            .expect("lenient refresh with strictCompat=false must succeed");
+        assert_eq!(ref_ok["ok"], true);
+        assert_eq!(ref_ok["skippedUnsupported"].as_array().unwrap().len(), 1);
+        let compat = &ref_ok["compatibilityReport"];
+        assert_eq!(compat["skippedProxies"].as_array().unwrap().len(), 1);
+        assert_eq!(compat["prunedRuleProviders"].as_array().unwrap().len(), 1);
+        assert_eq!(compat["emptiedGroups"].as_array().unwrap().len(), 1);
+        assert_eq!(compat["emptiedGroups"][0]["fallback"], "REJECT");
+        assert_eq!(compat["rewrittenRules"].as_array().unwrap().len(), 1);
+        assert_eq!(compat["rewrittenRules"][0]["rewrittenTarget"], "REJECT");
+        assert_eq!(compat["downgradedGroups"].as_array().unwrap().len(), 1);
+        assert_eq!(compat["downgradedGroups"][0]["originalType"], "relay");
+        assert_eq!(compat["downgradedGroups"][0]["mappedType"], "select");
+        assert!(compat["filteredRuleCount"].as_u64().unwrap_or(0) >= 1);
+        assert!(
+            compat["warningSummary"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+        assert_eq!(compat["hasIssues"], true);
+        assert!(ref_ok["ruleSanitization"].is_object());
+
+        let refreshed_prof = &ref_ok["refreshedProfile"];
+        assert!(refreshed_prof["last_error"].is_null());
+        assert_eq!(refreshed_prof["lastSkippedCount"], 1);
+        assert!(
+            refreshed_prof["lastFilteredRuleCount"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 1
+        );
+        assert_eq!(refreshed_prof["lastEmptiedGroupCount"], 1);
+        assert_eq!(refreshed_prof["lastPrunedProviderCount"], 1);
+        assert_eq!(refreshed_prof["lastRewrittenRuleCount"], 1);
+        assert_eq!(refreshed_prof["lastDowngradedGroupCount"], 1);
+
+        let _ = sub_stop.send(true);
+        sub_rt.shutdown_timeout(Duration::from_millis(200));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn import_refresh_and_list_profiles_emit_full_compatibility_report_counters_and_local_only_sanitization()
+     {
+        let _test_guard = UNIT_TEST_LOCK.lock();
+        let _ = stop_android_vpn_core();
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rustclash-jni-compat-report-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create temp state dir");
+
+        let rich_incompat_yaml = r#"
+allow-lan: true
+bind-address: "*"
+external-controller: 0.0.0.0:9090
+mode: rule
+dns:
+  enable: true
+  listen: 0.0.0.0:5353
+proxies:
+  - name: "Good-SS"
+    type: ss
+    server: 198.51.100.10
+    port: 8388
+    cipher: aes-128-gcm
+    password: "secret-password"
+  - name: "Bad-Snell"
+    type: snell
+    server: 198.51.100.11
+    port: 8389
+    psk: "secret-psk"
+proxy-groups:
+  - name: "PROXY"
+    type: select
+    proxies: ["Good-SS", "US-Only", "Relay-Chain"]
+  - name: "US-Only"
+    type: select
+    proxies: ["Bad-Snell"]
+  - name: "Relay-Chain"
+    type: relay
+    proxies: ["Good-SS"]
+rule-providers:
+  mrs-list:
+    type: http
+    behavior: domain
+    format: mrs
+    url: "https://example.com/list.mrs"
+rules:
+  - "RULE-SET,mrs-list,REJECT"
+  - "DOMAIN-SUFFIX,snell.example,Bad-Snell"
+  - "UNKNOWN-RULE-TYPE,abc,PROXY"
+  - "MATCH,PROXY"
+"#;
+
+        // 1. Live VPN import emits full compatibilityReport, ruleSanitization, backward-compat skippedUnsupported,
+        //    AND persists sanitized local-only YAML without exposing non-loopback listeners.
+        let protector = Arc::new(CallbackSocketProtector::counting(
+            "unit-compat-report",
+            false,
+        ));
+        let started = start_android_vpn_with_options(
+            #[cfg(unix)]
+            None,
+            Some(&tmp_dir),
+            "",
+            false,
+            false,
+            protector,
+        )
+        .expect("start live VPN");
+        assert_eq!(started["ok"], true);
+
+        let imp = android_import_unified_core(&tmp_dir, rich_incompat_yaml, true, true)
+            .expect("live lenient import");
+        assert_eq!(imp["ok"], true);
+        assert_eq!(imp["skippedUnsupported"].as_array().unwrap().len(), 1);
+        assert_eq!(imp["skippedUnsupported"][0]["name"], "Bad-Snell");
+
+        let compat = &imp["compatibilityReport"];
+        assert_eq!(compat["skippedProxies"].as_array().unwrap().len(), 1);
+        assert_eq!(compat["prunedRuleProviders"].as_array().unwrap().len(), 1);
+        assert_eq!(compat["emptiedGroups"].as_array().unwrap().len(), 1);
+        assert_eq!(compat["emptiedGroups"][0]["name"], "US-Only");
+        assert_eq!(compat["emptiedGroups"][0]["fallback"], "REJECT");
+        assert_eq!(compat["rewrittenRules"].as_array().unwrap().len(), 1);
+        assert_eq!(compat["rewrittenRules"][0]["originalTarget"], "Bad-Snell");
+        assert_eq!(compat["rewrittenRules"][0]["rewrittenTarget"], "REJECT");
+        assert_eq!(compat["downgradedGroups"].as_array().unwrap().len(), 1);
+        assert_eq!(compat["downgradedGroups"][0]["name"], "Relay-Chain");
+        assert_eq!(compat["downgradedGroups"][0]["originalType"], "relay");
+        assert_eq!(compat["downgradedGroups"][0]["mappedType"], "select");
+        assert!(compat["filteredRuleCount"].as_u64().unwrap_or(0) >= 1);
+        assert!(
+            compat["warningSummary"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+        assert_eq!(compat["hasIssues"], true);
+        assert!(imp["ruleSanitization"].is_object());
+        assert!(
+            imp["ruleSanitization"]["filteredRuleCount"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 1
+        );
+
+        // 2. Verify persisted disk YAML has strictly local-only listener config (including dns.listen!).
+        let active_id = imp["activeProfileId"].as_str().unwrap().to_string();
+        let disk_yaml =
+            std::fs::read_to_string(tmp_dir.join("profiles").join(format!("{active_id}.yaml")))
+                .expect("read persisted yaml");
+        let disk_cfg = ClashConfig::from_yaml_str(&disk_yaml).expect("parse persisted yaml");
+        assert!(!needs_local_only_sanitization(&disk_cfg));
+        assert!(!disk_cfg.allow_lan);
+        assert_eq!(disk_cfg.bind_address, "127.0.0.1");
+        assert!(!is_non_loopback_dns_listen(&disk_cfg.dns.listen));
+
+        // 3. Verify `android_profiles_snapshot_core` exposes all camelCase & snake_case compat counters.
+        let list = android_profiles_snapshot_core(&tmp_dir).expect("profiles snapshot");
+        let prof = list["profilesSnapshot"]["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == active_id)
+            .expect("active profile in snapshot");
+        assert_eq!(prof["lastSkippedCount"], 1);
+        assert!(prof["lastFilteredRuleCount"].as_u64().unwrap_or(0) >= 1);
+        assert_eq!(prof["lastEmptiedGroupCount"], 1);
+        assert_eq!(prof["lastPrunedProviderCount"], 1);
+        assert_eq!(prof["lastRewrittenRuleCount"], 1);
+        assert_eq!(prof["lastDowngradedGroupCount"], 1);
+        assert!(prof.get("matchOnlyFallbackTarget").is_some());
+        // Snake_case backwards compatibility preserved too:
+        assert_eq!(prof["last_skipped_count"], 1);
+        assert_eq!(prof["last_emptied_group_count"], 1);
+        assert_eq!(prof["last_pruned_provider_count"], 1);
+
+        // 4. Verify MATCH-only fallback profile sets `matchOnlyFallbackTarget`.
+        let match_only_yaml = r#"
+mode: rule
+proxies:
+  - name: "Only-Node"
+    type: socks5
+    server: 127.0.0.1
+    port: 11085
+proxy-groups:
+  - name: "PROXY"
+    type: select
+    proxies: ["Only-Node"]
+rules:
+  - "MATCH,PROXY"
+"#;
+        let mo_imp = android_import_unified_core(&tmp_dir, match_only_yaml, true, true)
+            .expect("import match-only yaml");
+        assert_eq!(
+            mo_imp["compatibilityReport"]["matchOnlyFallbackTarget"],
+            "PROXY"
+        );
+        let mo_list =
+            android_profiles_snapshot_core(&tmp_dir).expect("profiles snapshot match-only");
+        let mo_prof = mo_list["profilesSnapshot"]["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == mo_imp["activeProfileId"])
+            .expect("match-only profile in snapshot");
+        assert_eq!(mo_prof["matchOnlyFallbackTarget"], "PROXY");
+
+        assert!(stop_android_vpn_core());
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
