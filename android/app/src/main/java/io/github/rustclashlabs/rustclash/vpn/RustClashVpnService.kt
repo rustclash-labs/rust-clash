@@ -227,6 +227,9 @@ class RustClashVpnService : VpnService() {
     private var isScreenInteractive: Boolean = true
 
     @Volatile
+    private var isPowerSaveMode: Boolean = false
+
+    @Volatile
     private var lastScreenOffElapsedMs: Long = 0L
 
     @Volatile
@@ -578,11 +581,25 @@ class RustClashVpnService : VpnService() {
         }
 
         /**
+         * Computes whether the Rust proxy engine should operate in low-power mode (0 Hz background
+         * URLTest/preconnect/auto-update & idle QUIC/HTTP2 reaping).
+         * Engaged whenever the screen is non-interactive OR Android Battery Saver
+         * (`PowerManager.isPowerSaveMode`) is active.
+         */
+        internal fun computeEffectiveLowPowerMode(
+            isScreenInteractive: Boolean,
+            isPowerSaveMode: Boolean,
+        ): Boolean = !isScreenInteractive || isPowerSaveMode
+
+        /**
          * Executes `ACTION_SCREEN_ON` recovery actions in deterministic order:
          * 1. Resync physical underlying network FIRST (`resyncUnderlying`) so Android's `NetworkMonitor`
          *    and `VpnService.setUnderlyingNetworks` are fresh BEFORE native probes launch.
-         * 2. Exit low-power mode AFTER resync (`setNativeLowPowerMode(!isScreenStillInteractive())`),
-         *    so wake-triggered delay probes and auto-group refreshes run on the resynced link.
+         * 2. Recompute low-power mode AFTER resync
+         *    (`setNativeLowPowerMode(computeEffectiveLowPowerMode(isScreenStillInteractive(), isPowerSaveModeActive()))`),
+         *    so wake-triggered delay probes and auto-group refreshes run on the resynced link when
+         *    interactive and not in Battery Saver, while staying in low-power mode if Battery Saver
+         *    is active or the screen turned off again during resync.
          * 3. Capture overdue diagnostic slice if enabled.
          */
         internal suspend fun executeScreenOnWakeActions(
@@ -590,6 +607,7 @@ class RustClashVpnService : VpnService() {
             hasActiveSession: Boolean,
             isNativeLoaded: Boolean,
             isScreenStillInteractive: () -> Boolean,
+            isPowerSaveModeActive: () -> Boolean = { false },
             resyncUnderlying: suspend () -> Unit,
             setNativeLowPowerMode: (Boolean) -> Unit,
             captureOverdueSliceIfNeeded: suspend () -> Unit = {},
@@ -598,7 +616,14 @@ class RustClashVpnService : VpnService() {
                 runCatching { resyncUnderlying() }
             }
             if (isNativeLoaded) {
-                runCatching { setNativeLowPowerMode(!isScreenStillInteractive()) }
+                runCatching {
+                    setNativeLowPowerMode(
+                        computeEffectiveLowPowerMode(
+                            isScreenInteractive = isScreenStillInteractive(),
+                            isPowerSaveMode = isPowerSaveModeActive(),
+                        ),
+                    )
+                }
             }
             runCatching { captureOverdueSliceIfNeeded() }
         }
@@ -925,6 +950,7 @@ class RustClashVpnService : VpnService() {
         ensureNotificationChannel()
         val pm = getSystemService(PowerManager::class.java)
         isScreenInteractive = pm?.isInteractive ?: true
+        isPowerSaveMode = queryPowerSaveMode(pm)
     }
 
     internal fun requestStopInProcessFallback(): Boolean {
@@ -1271,8 +1297,16 @@ class RustClashVpnService : VpnService() {
 
             val pm = getSystemService(PowerManager::class.java)
             isScreenInteractive = pm?.isInteractive ?: true
+            isPowerSaveMode = queryPowerSaveMode(pm)
             lastScreenOffElapsedMs = if (isScreenInteractive) 0L else SystemClock.elapsedRealtime()
-            runCatching { NativeBridge.nativeSetLowPowerMode(!isScreenInteractive) }
+            runCatching {
+                NativeBridge.nativeSetLowPowerMode(
+                    computeEffectiveLowPowerMode(
+                        isScreenInteractive = isScreenInteractive,
+                        isPowerSaveMode = isPowerSaveMode,
+                    ),
+                )
+            }
             DebugLogManager.onVpnSessionStarted(
                 context = this,
                 isInteractive = isScreenInteractive,
@@ -1351,6 +1385,28 @@ class RustClashVpnService : VpnService() {
         getSystemService(PowerManager::class.java)?.isDeviceIdleMode ?: false
     }.getOrDefault(false)
 
+    private fun queryPowerSaveMode(
+        pm: PowerManager? = getSystemService(PowerManager::class.java),
+    ): Boolean = runCatching {
+        pm?.isPowerSaveMode ?: false
+    }.getOrDefault(false)
+
+    private fun dispatchNativeLowPowerModeUpdate() {
+        if (!NativeBridge.isLoadedFast) return
+        serviceScope.launch {
+            val lowPower = computeEffectiveLowPowerMode(
+                isScreenInteractive = isScreenInteractive,
+                isPowerSaveMode = isPowerSaveMode,
+            )
+            // Preserve the ACTION_SCREEN_ON invariant: while an underlying-network wake resync
+            // is in progress, never exit low-power mode prematurely (`executeScreenOnWakeActions`
+            // will apply the latest effective low-power state immediately after resync finishes).
+            if (lowPower || !isUnderlyingResyncInProgress) {
+                runCatching { NativeBridge.nativeSetLowPowerMode(lowPower) }
+            }
+        }
+    }
+
     private fun registerScreenStateObserver() {
         unregisterScreenStateObserver()
         val receiver = object : BroadcastReceiver() {
@@ -1358,13 +1414,10 @@ class RustClashVpnService : VpnService() {
                 when (intent?.action) {
                     Intent.ACTION_SCREEN_OFF -> {
                         isScreenInteractive = false
+                        isPowerSaveMode = queryPowerSaveMode()
                         lastScreenOffElapsedMs = SystemClock.elapsedRealtime()
                         DebugLogManager.onScreenInteractiveChanged(false)
-                        if (NativeBridge.isLoadedFast) {
-                            serviceScope.launch {
-                                runCatching { NativeBridge.nativeSetLowPowerMode(!isScreenInteractive) }
-                            }
-                        }
+                        dispatchNativeLowPowerModeUpdate()
                         telemetryJob?.cancel()
                         telemetryJob = null
                         debugSliceJob?.cancel()
@@ -1375,6 +1428,7 @@ class RustClashVpnService : VpnService() {
                         val priorOffElapsedMs = lastScreenOffElapsedMs
                         lastScreenOffElapsedMs = 0L
                         isScreenInteractive = true
+                        isPowerSaveMode = queryPowerSaveMode()
                         DebugLogManager.onScreenInteractiveChanged(true)
                         val expectedToken = instanceSessionToken.get()
                         val activeHandleAtWake = underlyingNetworkTracker.currentActiveHandle()
@@ -1411,6 +1465,7 @@ class RustClashVpnService : VpnService() {
                                     hasActiveSession = expectedToken != 0L,
                                     isNativeLoaded = NativeBridge.isLoadedFast,
                                     isScreenStillInteractive = { isScreenInteractive },
+                                    isPowerSaveModeActive = { isPowerSaveMode },
                                     resyncUnderlying = {
                                         resyncUnderlyingNetworkAfterScreenWake(
                                             expectedToken = expectedToken,
@@ -1440,6 +1495,21 @@ class RustClashVpnService : VpnService() {
                             }
                         }
                     }
+                    PowerManager.ACTION_POWER_SAVE_MODE_CHANGED -> {
+                        val pm = getSystemService(PowerManager::class.java)
+                        val powerSave = queryPowerSaveMode(pm)
+                        isPowerSaveMode = powerSave
+                        val interactive = isScreenInteractive
+                        val effectiveLowPower = computeEffectiveLowPowerMode(
+                            isScreenInteractive = interactive,
+                            isPowerSaveMode = powerSave,
+                        )
+                        DebugLogManager.recordEvent(
+                            "POWER_SAVE_MODE",
+                            "powerSave=$powerSave interactive=$interactive lowPower=$effectiveLowPower",
+                        )
+                        dispatchNativeLowPowerModeUpdate()
+                    }
                     PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED -> {
                         val pm = getSystemService(PowerManager::class.java)
                         val isDoze = pm?.isDeviceIdleMode ?: false
@@ -1452,6 +1522,7 @@ class RustClashVpnService : VpnService() {
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
+            addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
             addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
         }
         runCatching {
