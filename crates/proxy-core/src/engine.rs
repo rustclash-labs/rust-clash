@@ -4585,6 +4585,110 @@ impl ProxyEngine {
         Ok(report)
     }
 
+    pub fn export_active_node(
+        self: &Arc<Self>,
+        target_name: &str,
+        include_sensitive: bool,
+    ) -> Result<crate::profile::ExportedNodePayload> {
+        let clean_target = target_name.trim();
+        if clean_target.is_empty() {
+            return Err(ProxyError::Config("node name cannot be empty".into()));
+        }
+        if !self.demo_info().enabled
+            && let Some(mgr) = self.profile_manager()
+        {
+            return mgr.export_active_node(clean_target, include_sensitive);
+        }
+        let cfg = self.config_snapshot();
+        let node = cfg
+            .proxies
+            .iter()
+            .find(|p| p.name() == clean_target)
+            .ok_or_else(|| ProxyError::Routing(format!("node '{clean_target}' not found")))?;
+        crate::profile::export_node_payload(node, include_sensitive)
+    }
+
+    pub async fn clone_node_live(
+        self: &Arc<Self>,
+        source_name: &str,
+        new_name: Option<&str>,
+        auto_select: bool,
+    ) -> Result<crate::profile::NodeMutationReport> {
+        let mgr = self.ensure_profile_manager()?;
+        let checkpoint = mgr.capture_checkpoint();
+        let report = match mgr.clone_node_in_active(source_name, new_name, auto_select) {
+            Ok(r) => r,
+            Err(err) => {
+                mgr.restore_checkpoint(checkpoint);
+                return Err(err);
+            }
+        };
+        if let Err(err) = self
+            .activate_profile_config_with_selections(
+                report.config.clone(),
+                Some(&report.selected_groups),
+            )
+            .await
+        {
+            mgr.restore_checkpoint(checkpoint);
+            return Err(err);
+        }
+        let cloned_label = report
+            .added_nodes
+            .first()
+            .map(String::as_str)
+            .unwrap_or("node");
+        self.hub.push_log(
+            "info",
+            format!(
+                "Cloned proxy node '{}' -> '{cloned_label}'",
+                source_name.trim()
+            ),
+        );
+        Ok(report)
+    }
+
+    pub async fn upsert_node_from_clone_live(
+        self: &Arc<Self>,
+        clone_from: &str,
+        node: ProxyNodeConfig,
+        auto_select: bool,
+    ) -> Result<crate::profile::NodeMutationReport> {
+        let mgr = self.ensure_profile_manager()?;
+        let checkpoint = mgr.capture_checkpoint();
+        let report =
+            match mgr.upsert_node_in_active_with_clone(None, Some(clone_from), node, auto_select) {
+                Ok(r) => r,
+                Err(err) => {
+                    mgr.restore_checkpoint(checkpoint);
+                    return Err(err);
+                }
+            };
+        if let Err(err) = self
+            .activate_profile_config_with_selections(
+                report.config.clone(),
+                Some(&report.selected_groups),
+            )
+            .await
+        {
+            mgr.restore_checkpoint(checkpoint);
+            return Err(err);
+        }
+        let node_label = report
+            .added_nodes
+            .first()
+            .map(String::as_str)
+            .unwrap_or("node");
+        self.hub.push_log(
+            "info",
+            format!(
+                "Cloned and saved proxy node '{}' -> '{node_label}'",
+                clone_from.trim()
+            ),
+        );
+        Ok(report)
+    }
+
     pub async fn delete_node_live(
         self: &Arc<Self>,
         target_name: &str,

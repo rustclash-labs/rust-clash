@@ -2514,7 +2514,105 @@ pub fn android_upsert_node_core(
     let report = mgr
         .upsert_node_in_active(original_name, node, auto_select)
         .map_err(|e| redact_sensitive_text(&e.to_string()))?;
+    clear_offline_router_cache();
     Ok(build_android_mutation_json(&mgr, &report, false, None))
+}
+
+/// Offline + Live clone / duplicate of an existing concrete proxy node into a new manual node
+/// (preserving all unredacted credentials and attaching to the source node's proxy groups).
+pub fn android_clone_node_core(
+    state_dir: &Path,
+    source_name: &str,
+    new_name: Option<&str>,
+    auto_select: bool,
+) -> Result<serde_json::Value, String> {
+    record_state_dir(state_dir);
+    if let Some((runtime, engine)) = live_runtime_and_engine() {
+        let mgr = engine
+            .ensure_profile_manager()
+            .map_err(|e| redact_sensitive_text(&e.to_string()))?;
+        let report = runtime
+            .block_on(engine.clone_node_live(source_name, new_name, auto_select))
+            .map_err(|e| redact_sensitive_text(&e.to_string()))?;
+        let eff = engine.router().effective_primary_outbound();
+        return Ok(build_android_mutation_json(&mgr, &report, true, Some(eff)));
+    }
+
+    let _offline_guard = OFFLINE_PROFILE_LOCK.lock();
+    let mgr = ProfileManager::open_or_init(state_dir)
+        .map_err(|e| redact_sensitive_text(&e.to_string()))?;
+    let report = mgr
+        .clone_node_in_active(source_name, new_name, auto_select)
+        .map_err(|e| redact_sensitive_text(&e.to_string()))?;
+    clear_offline_router_cache();
+    Ok(build_android_mutation_json(&mgr, &report, false, None))
+}
+
+/// Offline + Live atomic clone-and-edit of an existing concrete proxy node: inserts a new node
+/// while restoring redacted credentials from `clone_from` without modifying `clone_from`.
+pub fn android_upsert_node_from_clone_core(
+    state_dir: &Path,
+    clone_from: &str,
+    node_json: &str,
+    auto_select: bool,
+) -> Result<serde_json::Value, String> {
+    record_state_dir(state_dir);
+    let node: ProxyNodeConfig = serde_json::from_str(node_json)
+        .map_err(|e| redact_sensitive_text(&format!("invalid node JSON: {e}")))?;
+
+    if let Some((runtime, engine)) = live_runtime_and_engine() {
+        let mgr = engine
+            .ensure_profile_manager()
+            .map_err(|e| redact_sensitive_text(&e.to_string()))?;
+        let report = runtime
+            .block_on(engine.upsert_node_from_clone_live(clone_from, node, auto_select))
+            .map_err(|e| redact_sensitive_text(&e.to_string()))?;
+        let eff = engine.router().effective_primary_outbound();
+        return Ok(build_android_mutation_json(&mgr, &report, true, Some(eff)));
+    }
+
+    let _offline_guard = OFFLINE_PROFILE_LOCK.lock();
+    let mgr = ProfileManager::open_or_init(state_dir)
+        .map_err(|e| redact_sensitive_text(&e.to_string()))?;
+    let report = mgr
+        .upsert_node_in_active_with_clone(None, Some(clone_from), node, auto_select)
+        .map_err(|e| redact_sensitive_text(&e.to_string()))?;
+    clear_offline_router_cache();
+    Ok(build_android_mutation_json(&mgr, &report, false, None))
+}
+
+/// Offline + Live single-node export as Share URI + standalone Clash YAML (unredacted only when
+/// `include_sensitive == true`, preserving strict error redaction on failure).
+pub fn android_export_node_core(
+    state_dir: &Path,
+    node_name: &str,
+    include_sensitive: bool,
+) -> Result<serde_json::Value, String> {
+    record_state_dir(state_dir);
+    let exported = if let Some((_, engine)) = live_runtime_and_engine()
+        && (engine.demo_info().enabled || engine.state_dir() == state_dir)
+    {
+        if !engine.demo_info().enabled {
+            let _ = engine.ensure_profile_manager();
+        }
+        engine
+            .export_active_node(node_name, include_sensitive)
+            .map_err(|e| redact_sensitive_text(&e.to_string()))?
+    } else {
+        let mgr = ProfileManager::open_or_init(state_dir)
+            .map_err(|e| redact_sensitive_text(&e.to_string()))?;
+        mgr.export_active_node(node_name, include_sensitive)
+            .map_err(|e| redact_sensitive_text(&e.to_string()))?
+    };
+
+    Ok(serde_json::json!({
+        "ok": true,
+        "name": exported.name,
+        "protocol": exported.protocol,
+        "uri": exported.uri,
+        "yaml": exported.yaml,
+        "redacted": exported.redacted,
+    }))
 }
 
 /// Offline + Live deletion of a concrete proxy node.
@@ -2851,6 +2949,83 @@ pub extern "system" fn Java_io_github_rustclashlabs_rustclash_vpn_NativeBridge_n
             orig_opt,
             &node_json,
             auto_select == JNI_TRUE,
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_rustclashlabs_rustclash_vpn_NativeBridge_nativeCloneNodePersisted<
+    'local,
+>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    state_dir_jstr: JString<'local>,
+    source_name_jstr: JString<'local>,
+    new_name_jstr: JString<'local>,
+    auto_select: jboolean,
+) -> jstring {
+    ensure_tracing_initialized();
+    jni_json_guarded(env, |env| {
+        let dir = jstring_to_rust(env, &state_dir_jstr)?;
+        let source_name = jstring_to_rust(env, &source_name_jstr)?;
+        let new_name = jstring_to_rust(env, &new_name_jstr)?;
+        let new_name_opt = if new_name.trim().is_empty() {
+            None
+        } else {
+            Some(new_name.trim())
+        };
+        android_clone_node_core(
+            Path::new(dir.trim()),
+            source_name.trim(),
+            new_name_opt,
+            auto_select == JNI_TRUE,
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_rustclashlabs_rustclash_vpn_NativeBridge_nativeUpsertNodeFromCloneJson<
+    'local,
+>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    state_dir_jstr: JString<'local>,
+    clone_from_jstr: JString<'local>,
+    node_json_jstr: JString<'local>,
+    auto_select: jboolean,
+) -> jstring {
+    ensure_tracing_initialized();
+    jni_json_guarded(env, |env| {
+        let dir = jstring_to_rust(env, &state_dir_jstr)?;
+        let clone_from = jstring_to_rust(env, &clone_from_jstr)?;
+        let node_json = jstring_to_rust(env, &node_json_jstr)?;
+        android_upsert_node_from_clone_core(
+            Path::new(dir.trim()),
+            clone_from.trim(),
+            &node_json,
+            auto_select == JNI_TRUE,
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_rustclashlabs_rustclash_vpn_NativeBridge_nativeExportNodeJson<
+    'local,
+>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    state_dir_jstr: JString<'local>,
+    node_name_jstr: JString<'local>,
+    include_sensitive: jboolean,
+) -> jstring {
+    ensure_tracing_initialized();
+    jni_json_guarded(env, |env| {
+        let dir = jstring_to_rust(env, &state_dir_jstr)?;
+        let node_name = jstring_to_rust(env, &node_name_jstr)?;
+        android_export_node_core(
+            Path::new(dir.trim()),
+            node_name.trim(),
+            include_sensitive == JNI_TRUE,
         )
     })
 }
@@ -7995,6 +8170,172 @@ rules:
             .find(|p| p["id"] == mo_imp["activeProfileId"])
             .expect("match-only profile in snapshot");
         assert_eq!(mo_prof["matchOnlyFallbackTarget"], "PROXY");
+
+        assert!(stop_android_vpn_core());
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn android_node_clone_upsert_from_clone_and_export_offline_and_live() {
+        use proxy_core::{
+            config::uri::parse_proxy_uri,
+            outbound::vless::encryption::{config::XorMode, generate_vless_encryption_pair},
+        };
+
+        let _test_guard = UNIT_TEST_LOCK.lock();
+        let _ = stop_android_vpn_core();
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rust-clash-android-clone-export-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let pq = generate_vless_encryption_pair(XorMode::Native, true, true).unwrap();
+        let real_uuid = "12345678-1234-4321-abcd-998877665544";
+        let seed_uri = format!(
+            "vless://{real_uuid}@198.51.100.10:443?type=tcp&encryption={}&security=none#po0-sh-nube-sg-lg",
+            pq.encryption
+        );
+
+        // 1. Offline import + offline clone + offline clone-and-edit + offline export (sensitive & redacted).
+        let imp = android_import_unified_core(&tmp_dir, &seed_uri, true, true)
+            .expect("offline import VLESS PQ URI");
+        assert_eq!(imp["ok"], true);
+        assert_eq!(imp["effectiveProtocol"], "VLESS+Encryption");
+
+        let cloned_off = android_clone_node_core(&tmp_dir, "po0-sh-nube-sg-lg", None, false)
+            .expect("offline auto-clone");
+        assert_eq!(cloned_off["ok"], true);
+        assert_eq!(cloned_off["vpnRunning"], false);
+        assert_eq!(cloned_off["addedNodes"][0], "po0-sh-nube-sg-lg-copy");
+
+        let edited_clone_json = serde_json::json!({
+            "type": "vless",
+            "name": "hs-gz-sg-lg",
+            "server": "203.0.113.88",
+            "port": 24433,
+            "uuid": "00000000-0000-0000-0000-000000000000",
+            "encryption": REDACTED_SECRET,
+            "tls": false,
+            "udp": true
+        })
+        .to_string();
+        let cf_off = android_upsert_node_from_clone_core(
+            &tmp_dir,
+            "po0-sh-nube-sg-lg",
+            &edited_clone_json,
+            true,
+        )
+        .expect("offline upsert from clone");
+        assert_eq!(cf_off["ok"], true);
+        assert_eq!(cf_off["addedNodes"][0], "hs-gz-sg-lg");
+        assert_eq!(cf_off["effectiveOutbound"], "hs-gz-sg-lg");
+        assert_eq!(cf_off["effectiveProtocol"], "VLESS+Encryption");
+
+        let exp_sens_off = android_export_node_core(&tmp_dir, "hs-gz-sg-lg", true)
+            .expect("offline sensitive export");
+        assert_eq!(exp_sens_off["ok"], true);
+        assert_eq!(exp_sens_off["name"], "hs-gz-sg-lg");
+        assert_eq!(exp_sens_off["protocol"], "VLESS+Encryption");
+        assert_eq!(exp_sens_off["redacted"], false);
+        let uri_off = exp_sens_off["uri"].as_str().unwrap();
+        let yaml_off = exp_sens_off["yaml"].as_str().unwrap();
+        assert!(uri_off.contains(&format!("{real_uuid}@203.0.113.88:24433")));
+        assert!(uri_off.contains(&pq.encryption));
+        assert!(yaml_off.contains(&pq.encryption));
+        assert_eq!(
+            parse_proxy_uri(uri_off).unwrap().protocol_label(),
+            "VLESS+Encryption"
+        );
+
+        let exp_red_off = android_export_node_core(&tmp_dir, "hs-gz-sg-lg", false)
+            .expect("offline redacted export");
+        assert_eq!(exp_red_off["ok"], true);
+        assert_eq!(exp_red_off["redacted"], true);
+        assert!(
+            !exp_red_off["uri"]
+                .as_str()
+                .unwrap()
+                .contains(&pq.encryption)
+        );
+        assert!(!exp_red_off["uri"].as_str().unwrap().contains(real_uuid));
+        assert!(
+            !exp_red_off["yaml"]
+                .as_str()
+                .unwrap()
+                .contains(&pq.encryption)
+        );
+
+        // 2. Start live VPN engine and verify live clone, live upsert-from-clone, and live export.
+        let protector = Arc::new(CallbackSocketProtector::counting(
+            "unit-clone-export-live",
+            false,
+        ));
+        let started = start_android_vpn_with_options(
+            #[cfg(unix)]
+            None,
+            Some(&tmp_dir),
+            "",
+            false,
+            false,
+            protector,
+        )
+        .expect("start live VPN");
+        assert_eq!(started["ok"], true);
+
+        let cloned_live =
+            android_clone_node_core(&tmp_dir, "po0-sh-nube-sg-lg", Some("po0-live-copy"), false)
+                .expect("live named clone");
+        assert_eq!(cloned_live["ok"], true);
+        assert_eq!(cloned_live["vpnRunning"], true);
+        assert_eq!(cloned_live["addedNodes"][0], "po0-live-copy");
+
+        let live_cf_json = serde_json::json!({
+            "type": "vless",
+            "name": "po0-live-relay",
+            "server": "198.51.100.99",
+            "port": 34433,
+            "uuid": "00000000-0000-0000-0000-000000000000",
+            "encryption": REDACTED_SECRET,
+            "tls": false,
+            "udp": true
+        })
+        .to_string();
+        let cf_live =
+            android_upsert_node_from_clone_core(&tmp_dir, "po0-sh-nube-sg-lg", &live_cf_json, true)
+                .expect("live upsert from clone");
+        assert_eq!(cf_live["ok"], true);
+        assert_eq!(cf_live["vpnRunning"], true);
+        assert_eq!(cf_live["effectiveOutbound"], "po0-live-relay");
+        assert_eq!(cf_live["effectiveProtocol"], "VLESS+Encryption");
+
+        let exp_sens_live = android_export_node_core(&tmp_dir, "po0-live-relay", true)
+            .expect("live sensitive export");
+        assert_eq!(exp_sens_live["ok"], true);
+        assert_eq!(exp_sens_live["redacted"], false);
+        assert_eq!(exp_sens_live["protocol"], "VLESS+Encryption");
+        assert!(
+            exp_sens_live["uri"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("{real_uuid}@198.51.100.99:34433"))
+        );
+        assert!(
+            exp_sens_live["uri"]
+                .as_str()
+                .unwrap()
+                .contains(&pq.encryption)
+        );
+
+        let exp_red_live = android_export_node_core(&tmp_dir, "po0-live-relay", false)
+            .expect("live redacted export");
+        assert_eq!(exp_red_live["ok"], true);
+        assert_eq!(exp_red_live["redacted"], true);
+        assert!(
+            !exp_red_live["uri"]
+                .as_str()
+                .unwrap()
+                .contains(&pq.encryption)
+        );
 
         assert!(stop_android_vpn_core());
         let _ = std::fs::remove_dir_all(&tmp_dir);

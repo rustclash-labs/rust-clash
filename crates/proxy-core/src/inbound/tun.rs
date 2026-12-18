@@ -2583,16 +2583,20 @@ fn register_syn_flow(
         if let Some(g) = sniff_override_guard.as_mut() {
             g.mark_established();
         }
-        let leaf_outbound = decision.outbound.name();
-        if decision.outbound.exit_category() == "PROXY"
-            && !matches!(leaf_outbound, "DIRECT" | "REJECT")
+        // Defer passive delay stamping until at least 1 downlink byte is received from the
+        // remote stream so 0-RTT blackhole proxies (e.g. VLESS/Trojan/SS auth or encryption
+        // mismatch that accept TCP with 0 B RX) never receive a misleading healthy latency badge.
+        let mut pending_passive_delay = if decision.outbound.exit_category() == "PROXY"
+            && !matches!(decision.outbound.name(), "DIRECT" | "REJECT")
         {
-            current_router.record_passive_delay_if_stale(
-                leaf_outbound,
+            Some((
+                current_router,
+                decision.outbound,
                 dial_start.elapsed().as_millis().max(1) as u64,
-                180_000,
-            );
-        }
+            ))
+        } else {
+            None
+        };
 
         let tracked = conn_guard.into_tracked_stream(outbound);
         let (mut rd, mut wr) = tokio::io::split(tracked);
@@ -2683,6 +2687,13 @@ fn register_syn_flow(
                         Err(_) => break,
                     },
                 };
+                if let Some((router, outbound, connect_elapsed_ms)) = pending_passive_delay.take() {
+                    router.record_passive_delay_if_stale(
+                        outbound.name(),
+                        connect_elapsed_ms,
+                        180_000,
+                    );
+                }
                 if let Some(handle) = raw_ip_progress.as_mut() {
                     handle.note_download_received();
                 }
@@ -3099,3 +3110,308 @@ pub fn try_attach_linux_os_tun(
 #[cfg(test)]
 #[path = "tun_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod passive_delay_tests {
+    use super::*;
+    use async_trait::async_trait;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    struct SimulatedProxyOutbound {
+        name: &'static str,
+        connect_delay: Duration,
+        reply_payload: Option<&'static [u8]>,
+        keep_open_after_reply: bool,
+    }
+
+    #[async_trait]
+    impl crate::outbound::OutboundHandler for SimulatedProxyOutbound {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn protocol(&self) -> &'static str {
+            "VLESS"
+        }
+
+        fn exit_category(&self) -> &'static str {
+            "PROXY"
+        }
+
+        async fn connect_tcp(
+            &self,
+            _target: &TargetAddr,
+        ) -> io::Result<crate::outbound::BoxedStream> {
+            tokio::time::sleep(self.connect_delay).await;
+            let (client_side, mut server_side) = tokio::io::duplex(4096);
+            let reply_payload = self.reply_payload;
+            let keep_open = self.keep_open_after_reply;
+            tokio::spawn(async move {
+                let mut buf = [0u8; 256];
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(2), server_side.read(&mut buf)).await;
+                if let Some(bytes) = reply_payload {
+                    let _ = server_side.write_all(bytes).await;
+                    let _ = server_side.flush().await;
+                    if keep_open {
+                        // Simulate a long-lived stream (e.g. HTTP/2 or push channel) that stays
+                        // open after sending its initial response bytes.
+                        let _ = server_side.read(&mut buf).await;
+                    }
+                }
+                let _ = server_side.shutdown().await;
+            });
+            Ok(Box::new(client_side))
+        }
+    }
+
+    fn build_ipv4_tcp_pkt(
+        src: (Ipv4Addr, u16),
+        dst: (Ipv4Addr, u16),
+        control: smoltcp::wire::TcpControl,
+        seq: i32,
+        ack: Option<i32>,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let checksum_caps = ChecksumCapabilities::default();
+        let (src_ip, src_port) = src;
+        let (dst_ip, dst_port) = dst;
+        let is_syn = control == smoltcp::wire::TcpControl::Syn;
+        let tcp_repr = smoltcp::wire::TcpRepr {
+            src_port,
+            dst_port,
+            control,
+            seq_number: smoltcp::wire::TcpSeqNumber(seq),
+            ack_number: ack.map(smoltcp::wire::TcpSeqNumber),
+            window_len: 65535,
+            window_scale: None,
+            max_seg_size: is_syn.then_some(1440),
+            sack_permitted: is_syn,
+            sack_ranges: [None, None, None],
+            timestamp: None,
+            payload,
+        };
+        let tcp_len = tcp_repr.buffer_len();
+        let ip_repr = Ipv4Repr {
+            src_addr: src_ip,
+            dst_addr: dst_ip,
+            next_header: IpProtocol::Tcp,
+            payload_len: tcp_len,
+            hop_limit: 64,
+        };
+        let mut bytes = vec![0u8; ip_repr.buffer_len() + tcp_len];
+        let mut ip_pkt = Ipv4Packet::new_unchecked(&mut bytes);
+        ip_repr.emit(&mut ip_pkt, &checksum_caps);
+        let mut tcp_pkt = TcpPacket::new_unchecked(ip_pkt.payload_mut());
+        tcp_repr.emit(
+            &mut tcp_pkt,
+            &IpAddress::Ipv4(src_ip),
+            &IpAddress::Ipv4(dst_ip),
+            &checksum_caps,
+        );
+        bytes
+    }
+
+    async fn run_tun_tcp_exchange(
+        vtun: &mut VirtualTunHandle,
+        client: (Ipv4Addr, u16),
+        dst: (Ipv4Addr, u16),
+        payload: &[u8],
+        expect_downlink: bool,
+    ) {
+        vtun.ingress_tx
+            .send(build_ipv4_tcp_pkt(
+                client,
+                dst,
+                smoltcp::wire::TcpControl::Syn,
+                1_000,
+                None,
+                &[],
+            ))
+            .await
+            .unwrap();
+
+        let server_next_seq = {
+            let syn_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let rem = syn_deadline.saturating_duration_since(tokio::time::Instant::now());
+                let raw = tokio::time::timeout(rem, vtun.egress_rx.recv())
+                    .await
+                    .expect("expected SYN-ACK")
+                    .expect("egress channel open");
+                if let Ok(ip4_sa) = Ipv4Packet::new_checked(&raw)
+                    && let Ok(tcp_sa) = TcpPacket::new_checked(ip4_sa.payload())
+                    && tcp_sa.dst_port() == client.1
+                    && tcp_sa.src_port() == dst.1
+                {
+                    assert!(tcp_sa.syn() && tcp_sa.ack());
+                    break tcp_sa.seq_number().0.wrapping_add(1);
+                }
+            }
+        };
+
+        vtun.ingress_tx
+            .send(build_ipv4_tcp_pkt(
+                client,
+                dst,
+                smoltcp::wire::TcpControl::None,
+                1_001,
+                Some(server_next_seq),
+                &[],
+            ))
+            .await
+            .unwrap();
+
+        vtun.ingress_tx
+            .send(build_ipv4_tcp_pkt(
+                client,
+                dst,
+                smoltcp::wire::TcpControl::Psh,
+                1_001,
+                Some(server_next_seq),
+                payload,
+            ))
+            .await
+            .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut saw_payload = false;
+        let mut saw_fin = false;
+        while tokio::time::Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(rem, vtun.egress_rx.recv()).await {
+                Ok(Some(raw)) => {
+                    if let Ok(ip4) = Ipv4Packet::new_checked(&raw)
+                        && let Ok(tcp) = TcpPacket::new_checked(ip4.payload())
+                        && tcp.dst_port() == client.1
+                        && tcp.src_port() == dst.1
+                    {
+                        if !tcp.payload().is_empty() {
+                            saw_payload = true;
+                            if expect_downlink {
+                                break;
+                            }
+                        }
+                        if tcp.fin() || tcp.rst() {
+                            saw_fin = true;
+                            if !expect_downlink {
+                                // ACK remote FIN and send client FIN to close flow cleanly.
+                                let ack_seq = tcp.seq_number().0.wrapping_add(1);
+                                let _ = vtun
+                                    .ingress_tx
+                                    .send(build_ipv4_tcp_pkt(
+                                        client,
+                                        dst,
+                                        smoltcp::wire::TcpControl::Fin,
+                                        1_001i32.wrapping_add(payload.len() as i32),
+                                        Some(ack_seq),
+                                        &[],
+                                    ))
+                                    .await;
+                                break;
+                            }
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+        if expect_downlink {
+            assert!(
+                saw_payload,
+                "expected >= 1 downlink byte from healthy proxy"
+            );
+        } else {
+            assert!(!saw_payload, "blackhole proxy must emit 0 downlink bytes");
+            assert!(saw_fin, "expected FIN/RST from blackhole proxy EOF");
+        }
+    }
+
+    #[tokio::test]
+    async fn tun_passive_delay_not_recorded_on_zero_rx_blackhole_and_recorded_on_first_rx_byte() {
+        let dns = Arc::new(
+            crate::dns::FakeIpDnsEngine::new(&crate::config::DnsConfig::default()).unwrap(),
+        );
+        let blackhole_ip = dns.assign_fake_ip("blackhole.example.test");
+        let healthy_ip = dns.assign_fake_ip("healthy.example.test");
+
+        let mut outbounds: HashMap<String, crate::outbound::DynOutbound> = HashMap::new();
+        outbounds.insert(
+            "blackhole-vless".to_string(),
+            Arc::new(SimulatedProxyOutbound {
+                name: "blackhole-vless",
+                connect_delay: Duration::from_millis(20),
+                reply_payload: None,
+                keep_open_after_reply: false,
+            }),
+        );
+        outbounds.insert(
+            "healthy-vless".to_string(),
+            Arc::new(SimulatedProxyOutbound {
+                name: "healthy-vless",
+                connect_delay: Duration::from_millis(20),
+                reply_payload: Some(b"OK"),
+                keep_open_after_reply: true,
+            }),
+        );
+
+        let rules = vec![
+            "DOMAIN,blackhole.example.test,blackhole-vless".to_string(),
+            "DOMAIN,healthy.example.test,healthy-vless".to_string(),
+            "MATCH,DIRECT".to_string(),
+        ];
+        let router = Arc::new(
+            Router::new(crate::config::RunMode::Rule, outbounds, &[], &rules, dns).unwrap(),
+        );
+        let router_slot = Arc::new(RwLock::new(Arc::clone(&router)));
+        let hub = Arc::new(TelemetryHub::new());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (mut vtun, tun_task) =
+            spawn_userspace_tun(1500, router_slot, Arc::clone(&hub), shutdown_rx);
+
+        // 1. Blackhole proxy completes TCP connect (~20ms) then immediately EOFs with 0 B RX:
+        //    must NEVER stamp passive delay on `router.delays()`.
+        run_tun_tcp_exchange(
+            &mut vtun,
+            (Ipv4Addr::new(198, 18, 0, 10), 55001),
+            (blackhole_ip, 443),
+            b"client-hello-to-blackhole",
+            false,
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while hub.zero_rx_closed_total() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("blackhole flow should close as zeroRx");
+        assert_eq!(
+            router.delays().latest_delay("blackhole-vless"),
+            None,
+            "0-RX blackhole proxy must NOT receive a fake passive delay badge"
+        );
+
+        // 2. Healthy proxy sends >= 1 downlink byte and stays open (long-lived stream):
+        //    must promptly stamp passive delay (~20ms) as soon as the first byte arrives!
+        run_tun_tcp_exchange(
+            &mut vtun,
+            (Ipv4Addr::new(198, 18, 0, 10), 55002),
+            (healthy_ip, 443),
+            b"client-hello-to-healthy",
+            true,
+        )
+        .await;
+        let recorded = router
+            .delays()
+            .latest_delay("healthy-vless")
+            .expect("healthy proxy must record passive delay upon first downlink byte");
+        assert!(
+            recorded >= 10,
+            "expected recorded connect elapsed >= 10ms, got {recorded}ms"
+        );
+
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(1), tun_task).await;
+    }
+}

@@ -78,7 +78,7 @@ A stable, low-power, lightweight pure-Rust proxy core and userspace TUN client f
 
 ## Download
 
-Get the latest build from [`v0.5.21` Latest Release](https://github.com/rustclash-labs/rust-clash/releases/latest) (all artifacts ship with `SHA256SUMS.txt`).
+Get the latest build from [`v0.5.22` Latest Release](https://github.com/rustclash-labs/rust-clash/releases/latest) (all artifacts ship with `SHA256SUMS.txt`).
 
 | Platform | Maturity | Packages | Notes |
 | --- | --- | --- | --- |

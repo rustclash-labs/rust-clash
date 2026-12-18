@@ -33,20 +33,24 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Clear
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FilterAlt
 import androidx.compose.material.icons.rounded.FilterList
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.MoreVert
-import androidx.compose.material.icons.rounded.QrCode
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarOutline
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
@@ -87,6 +91,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalConfiguration
@@ -100,6 +105,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import io.github.rustclashlabs.rustclash.ui.model.AppUiState
+import io.github.rustclashlabs.rustclash.ui.model.ExportedNodeUi
+import io.github.rustclashlabs.rustclash.ui.model.NodeEditorSupport
 import io.github.rustclashlabs.rustclash.ui.model.ProxyGroupItem
 import io.github.rustclashlabs.rustclash.ui.model.ProxyNodeItem
 import io.github.rustclashlabs.rustclash.ui.model.UiJsonParsers
@@ -108,7 +115,8 @@ import io.github.rustclashlabs.rustclash.ui.theme.LocalRustClashColors
 import io.github.rustclashlabs.rustclash.ui.theme.ModalInlineErrorBanner
 import io.github.rustclashlabs.rustclash.ui.theme.ProtocolBadge
 import io.github.rustclashlabs.rustclash.vpn.NodeImportSupport
-import org.json.JSONArray
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -129,13 +137,20 @@ fun NodesScreen(
     onDeleteNode: (nodeName: String) -> Unit,
     onDeduplicateNodes: () -> Unit,
     onToggleFavorite: (nodeName: String) -> Unit = {},
+    onOpenNodeClone: (ProxyNodeItem) -> Unit = {},
+    onQuickCopyShareUri: (ProxyNodeItem) -> Unit = {},
+    onExportNode: suspend (nodeName: String, includeSensitive: Boolean) -> Result<ExportedNodeUi> = { _, _ ->
+        Result.failure(IllegalStateException("导出功能不可用"))
+    },
+    onCopyTextToClipboard: (label: String, text: String, sensitive: Boolean, toastMessage: String) -> Unit = { _, _, _, _ -> },
+    onSharePlainText: (subject: String, text: String, chooserTitle: String) -> Unit = { _, _, _ -> },
 ) {
     val extColors = LocalRustClashColors.current
     var showOverflowMenu by remember { mutableStateOf(false) }
     var showSearchBar by rememberSaveable { mutableStateOf(false) }
     var topCategoryTab by rememberSaveable { mutableIntStateOf(0) } // 0 = 全部, 1 = 收藏, 2 = 分组
     var pendingDeleteNode by remember { mutableStateOf<String?>(null) }
-    var qrPreviewNode by remember { mutableStateOf<ProxyNodeItem?>(null) }
+    var exportDialogNode by remember { mutableStateOf<ProxyNodeItem?>(null) }
 
     val selectableGroups = remember(state.groups) {
         state.groups.filter { it.name != "GLOBAL" }
@@ -622,7 +637,9 @@ fun NodesScreen(
                             onToggleFavorite = { onToggleFavorite(item.name) },
                             onTestDelay = { onTestSingleDelay(item.name) },
                             onEdit = { onOpenNodeEdit(item) },
-                            onShowQr = { qrPreviewNode = item },
+                            onClone = { onOpenNodeClone(item) },
+                            onQuickCopyShareUri = { onQuickCopyShareUri(item) },
+                            onExport = { exportDialogNode = item },
                             onDelete = { pendingDeleteNode = item.name },
                         )
                     }
@@ -655,10 +672,13 @@ fun NodesScreen(
         )
     }
 
-    if (qrPreviewNode != null) {
-        NodeQrInfoDialog(
-            node = qrPreviewNode!!,
-            onDismiss = { qrPreviewNode = null },
+    if (exportDialogNode != null) {
+        NodeExportDialog(
+            node = exportDialogNode!!,
+            onExportNode = onExportNode,
+            onCopyTextToClipboard = onCopyTextToClipboard,
+            onSharePlainText = onSharePlainText,
+            onDismiss = { exportDialogNode = null },
         )
     }
 }
@@ -674,7 +694,9 @@ private fun NodeRowCard(
     onToggleFavorite: () -> Unit,
     onTestDelay: () -> Unit,
     onEdit: () -> Unit,
-    onShowQr: () -> Unit,
+    onClone: () -> Unit,
+    onQuickCopyShareUri: () -> Unit,
+    onExport: () -> Unit,
     onDelete: () -> Unit,
 ) {
     val extColors = LocalRustClashColors.current
@@ -836,11 +858,27 @@ private fun NodeRowCard(
                                 },
                             )
                             DropdownMenuItem(
-                                text = { Text("节点信息二维码") },
-                                leadingIcon = { Icon(Icons.Rounded.QrCode, contentDescription = null) },
+                                text = { Text("复制节点 / 改入口") },
+                                leadingIcon = { Icon(Icons.Rounded.ContentCopy, contentDescription = null) },
                                 onClick = {
                                     menuExpanded = false
-                                    onShowQr()
+                                    onClone()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("复制分享链接") },
+                                leadingIcon = { Icon(Icons.Rounded.Link, contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onQuickCopyShareUri()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("导出 / 分享节点") },
+                                leadingIcon = { Icon(Icons.Rounded.Share, contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onExport()
                                 },
                             )
                             HorizontalDivider()
@@ -1176,133 +1214,67 @@ fun ImportPayloadBottomSheet(
 @Composable
 fun NodeEditorDialog(
     existingNode: ProxyNodeItem?,
+    cloneFromName: String? = null,
+    existingNodeNames: Collection<String> = emptyList(),
     isSaving: Boolean = false,
     backendError: String? = null,
     onClearBackendError: () -> Unit = {},
     defaultAutoSelect: Boolean = false,
     onDismiss: () -> Unit,
     onSave: (originalName: String?, nodeJson: JSONObject, autoSelect: Boolean) -> Unit,
+    onSaveClone: ((cloneFrom: String, nodeJson: JSONObject, autoSelect: Boolean) -> Unit)? = null,
 ) {
-    val isEditing = existingNode != null
+    val extColors = LocalRustClashColors.current
+    val isCloning = !cloneFromName.isNullOrBlank() && existingNode != null
+    val isEditing = existingNode != null && !isCloning
+    val hasBaseSource = existingNode != null
     val dialogScrollState = rememberScrollState()
-    val protocols = listOf(
-        "vless" to "VLESS",
-        "vmess" to "VMess",
-        "ss" to "SS",
-        "trojan" to "Trojan",
-        "hysteria2" to "Hy2",
-        "tuic" to "TUIC",
-        "anytls" to "AnyTLS",
-        "socks5" to "SOCKS5",
-        "http" to "HTTP",
-    )
-    val existingProto = existingNode?.type?.lowercase()?.let {
-        when (it) {
-            "socks" -> "socks5"
-            "hy2" -> "hysteria2"
-            else -> it
-        }
-    }
-    val existingRawObj = remember(existingNode) {
-        existingNode?.rawRedactedJson
-            ?.takeIf { it.isNotBlank() }
-            ?.let { raw -> runCatching { JSONObject(raw) }.getOrNull() }
-    }
-    var selectedProto by remember(existingNode) {
-        mutableStateOf(
-            existingProto?.takeIf { p -> protocols.any { it.first == p } } ?: "vless",
+    val protocols = NodeEditorSupport.SUPPORTED_PROTOCOLS
+    val existingProto = NodeEditorSupport.normalizeProtocol(existingNode?.type)
+    val existingRawObj = remember(existingNode) { NodeEditorSupport.parseRawJson(existingNode) }
+    val initialDraft = remember(existingNode, cloneFromName, existingNodeNames) {
+        NodeEditorSupport.createInitialDraft(
+            existingNode = existingNode,
+            cloneFromName = cloneFromName,
+            existingNodeNames = existingNodeNames,
         )
     }
-    var name by remember(existingNode) { mutableStateOf(existingNode?.name ?: "") }
-    var server by remember(existingNode) { mutableStateOf(existingNode?.server ?: "") }
-    var portText by remember(existingNode) { mutableStateOf((existingNode?.port ?: 443).toString()) }
-    var username by remember(existingNode) { mutableStateOf(existingNode?.username ?: "") }
-    var secret by remember(existingNode) { mutableStateOf("") }
-    var tuicPassword by remember(existingNode) { mutableStateOf("") }
-    var cipherOrEnc by remember(existingNode) {
-        mutableStateOf(
-            when (existingProto) {
-                "ss" -> existingNode.cipher.ifBlank { "aes-256-gcm" }
-                "vmess" -> existingNode.cipher.ifBlank { "auto" }
-                "vless" -> existingNode.encryption.takeIf { it != "***REDACTED***" } ?: "none"
-                else -> "aes-256-gcm"
-            },
-        )
+
+    var selectedProto by remember(existingNode, cloneFromName) { mutableStateOf(initialDraft.selectedProto) }
+    var name by remember(existingNode, cloneFromName) { mutableStateOf(initialDraft.name) }
+    var server by remember(existingNode, cloneFromName) { mutableStateOf(initialDraft.server) }
+    var portText by remember(existingNode, cloneFromName) { mutableStateOf(initialDraft.portText) }
+    var username by remember(existingNode, cloneFromName) { mutableStateOf(initialDraft.username) }
+    var secret by remember(existingNode, cloneFromName) { mutableStateOf(initialDraft.secret) }
+    var tuicPassword by remember(existingNode, cloneFromName) { mutableStateOf(initialDraft.tuicPassword) }
+    var cipherOrEnc by remember(existingNode, cloneFromName) { mutableStateOf(initialDraft.cipherOrEnc) }
+    var vlessFlow by remember(existingNode, cloneFromName) { mutableStateOf(initialDraft.vlessFlow) }
+    var vlessReality by remember(existingNode, cloneFromName) { mutableStateOf(initialDraft.vlessReality) }
+    var realityPublicKey by remember(existingNode, cloneFromName) { mutableStateOf(initialDraft.realityPublicKey) }
+    var realityShortId by remember(existingNode, cloneFromName) { mutableStateOf(initialDraft.realityShortId) }
+    var realitySpiderX by remember(existingNode, cloneFromName) { mutableStateOf(initialDraft.realitySpiderX) }
+    var clientFingerprint by remember(existingNode, cloneFromName) { mutableStateOf(initialDraft.clientFingerprint) }
+    var hy2Ports by remember(existingNode, cloneFromName) { mutableStateOf(initialDraft.hy2Ports) }
+    var hy2ObfsEnabled by remember(existingNode, cloneFromName) { mutableStateOf(initialDraft.hy2ObfsEnabled) }
+    var hy2ObfsPassword by remember(existingNode, cloneFromName) { mutableStateOf(initialDraft.hy2ObfsPassword) }
+    var hy2Up by remember(existingNode, cloneFromName) { mutableStateOf(initialDraft.hy2Up) }
+    var hy2Down by remember(existingNode, cloneFromName) { mutableStateOf(initialDraft.hy2Down) }
+    var tuicUdpRelayMode by remember(existingNode, cloneFromName) { mutableStateOf(initialDraft.tuicUdpRelayMode) }
+    var tuicCongestion by remember(existingNode, cloneFromName) { mutableStateOf(initialDraft.tuicCongestion) }
+    var tuicZeroRtt by remember(existingNode, cloneFromName) { mutableStateOf(initialDraft.tuicZeroRtt) }
+    var transportNet by remember(existingNode, cloneFromName) { mutableStateOf(initialDraft.transportNet) }
+    var wsPath by remember(existingNode, cloneFromName) { mutableStateOf(initialDraft.wsPath) }
+    var wsHost by remember(existingNode, cloneFromName) { mutableStateOf(initialDraft.wsHost) }
+    var maxEarlyDataText by remember(existingNode, cloneFromName) { mutableStateOf(initialDraft.maxEarlyDataText) }
+    var sni by remember(existingNode, cloneFromName) { mutableStateOf(initialDraft.sni) }
+    var alpnText by remember(existingNode, cloneFromName) { mutableStateOf(initialDraft.alpnText) }
+    var tlsEnabled by remember(existingNode, cloneFromName) { mutableStateOf(initialDraft.tlsEnabled) }
+    var udpEnabled by remember(existingNode, cloneFromName) { mutableStateOf(initialDraft.udpEnabled) }
+    var skipCertVerify by remember(existingNode, cloneFromName) { mutableStateOf(initialDraft.skipCertVerify) }
+    var autoSelect by remember(existingNode, cloneFromName, defaultAutoSelect) {
+        mutableStateOf(!hasBaseSource && defaultAutoSelect)
     }
-    var vlessFlow by remember(existingNode) { mutableStateOf(existingNode?.flow ?: "") }
-    var vlessReality by remember(existingNode) { mutableStateOf(existingNode?.realityEnabled ?: false) }
-    var realityPublicKey by remember(existingNode) {
-        mutableStateOf(existingNode?.realityPublicKey?.takeIf { it != "***REDACTED***" } ?: "")
-    }
-    var realityShortId by remember(existingNode) {
-        mutableStateOf(existingNode?.realityShortId?.takeIf { it != "***REDACTED***" } ?: "")
-    }
-    var clientFingerprint by remember(existingNode) {
-        mutableStateOf(existingNode?.clientFingerprint?.ifBlank { "chrome" } ?: "chrome")
-    }
-    var hy2Ports by remember(existingNode) { mutableStateOf(existingNode?.ports ?: "") }
-    var hy2ObfsEnabled by remember(existingNode) {
-        mutableStateOf(existingNode?.obfs?.equals("salamander", ignoreCase = true) == true)
-    }
-    var hy2ObfsPassword by remember(existingNode) { mutableStateOf("") }
-    var hy2Up by remember(existingNode) {
-        mutableStateOf(existingRawObj?.optString("up", "")?.takeIf { it != "null" } ?: "")
-    }
-    var hy2Down by remember(existingNode) {
-        mutableStateOf(existingRawObj?.optString("down", "")?.takeIf { it != "null" } ?: "")
-    }
-    var tuicUdpRelayMode by remember(existingNode) {
-        mutableStateOf(existingNode?.udpRelayMode?.ifBlank { "native" } ?: "native")
-    }
-    var tuicCongestion by remember(existingNode) {
-        mutableStateOf(existingNode?.congestionController?.ifBlank { "bbr" } ?: "bbr")
-    }
-    var tuicZeroRtt by remember(existingNode) { mutableStateOf(existingNode?.zeroRttHandshake ?: false) }
-    var transportNet by remember(existingNode) {
-        mutableStateOf(
-            existingNode?.network?.lowercase()?.takeIf { it == "ws" || it == "tcp" } ?: "tcp",
-        )
-    }
-    var wsPath by remember(existingNode) { mutableStateOf(existingNode?.wsPath?.ifBlank { "/ws" } ?: "/ws") }
-    var wsHost by remember(existingNode) { mutableStateOf(existingNode?.wsHost ?: "") }
-    var maxEarlyDataText by remember(existingNode) {
-        mutableStateOf(if ((existingNode?.maxEarlyData ?: 0) > 0) existingNode!!.maxEarlyData.toString() else "0")
-    }
-    var sni by remember(existingNode) { mutableStateOf(existingNode?.sni ?: "") }
-    var alpnText by remember(existingNode) {
-        val initialAlpn = existingRawObj?.optJSONArray("alpn")?.let { arr ->
-            buildList {
-                for (i in 0 until arr.length()) {
-                    val item = arr.optString(i, "").trim()
-                    if (item.isNotEmpty()) add(item)
-                }
-            }.joinToString(", ")
-        } ?: ""
-        mutableStateOf(initialAlpn)
-    }
-    var tlsEnabled by remember(existingNode) {
-        mutableStateOf(
-            if (existingNode?.realityEnabled == true) {
-                true
-            } else if (existingRawObj?.has("tls") == true) {
-                existingRawObj.optBoolean("tls", existingNode?.tls ?: true)
-            } else {
-                existingNode?.tls ?: (selectedProto in setOf("vless", "trojan", "anytls", "hysteria2", "tuic"))
-            },
-        )
-    }
-    var udpEnabled by remember(existingNode) {
-        mutableStateOf(
-            if (existingRawObj?.has("udp") == true) {
-                existingRawObj.optBoolean("udp", existingNode?.udp ?: (selectedProto != "http"))
-            } else {
-                existingNode?.udp ?: (selectedProto != "http")
-            },
-        )
-    }
-    var skipCertVerify by remember(existingNode) { mutableStateOf(existingNode?.skipCertVerify ?: false) }
-    var autoSelect by remember(existingNode, defaultAutoSelect) { mutableStateOf(!isEditing && defaultAutoSelect) }
-    var validationError by remember(existingNode) { mutableStateOf<String?>(null) }
+    var validationError by remember(existingNode, cloneFromName) { mutableStateOf<String?>(null) }
 
     val clearErrors = {
         if (validationError != null) validationError = null
@@ -1323,7 +1295,9 @@ fun NodeEditorDialog(
             selectedProto == "vmess" ||
             selectedProto == "trojan"
     val isAuthOptional = selectedProto == "socks5" || selectedProto == "http"
-    val protoSwitchedOnEdit = isEditing && selectedProto != existingProto
+    val protoSwitchedOnEdit = hasBaseSource && selectedProto != existingProto
+    val canPreserveSourceSecrets = hasBaseSource && !protoSwitchedOnEdit
+    val hasRedactedVlessEnc = NodeEditorSupport.hasRedactedVlessEncryption(existingNode)
 
     AlertDialog(
         onDismissRequest = { if (!isSaving) onDismiss() },
@@ -1333,7 +1307,11 @@ fun NodeEditorDialog(
             .widthIn(max = 520.dp),
         title = {
             Text(
-                text = if (isEditing) "编辑节点：${existingNode?.name}" else "手动添加节点",
+                text = when {
+                    isCloning -> "复制节点（可改入口）"
+                    isEditing -> "编辑节点：${existingNode?.name}"
+                    else -> "手动添加节点"
+                },
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -1346,6 +1324,22 @@ fun NodeEditorDialog(
                     .verticalScroll(dialogScrollState),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                if (isCloning) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = extColors.cardSubtle,
+                        border = BorderStroke(1.dp, extColors.hairline),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = "基于原节点「$cloneFromName」创建副本：可直接修改服务器地址、端口或名称，留空密钥将自动沿用原节点凭证，原节点保持不变。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(10.dp),
+                        )
+                    }
+                }
+
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1363,31 +1357,16 @@ fun NodeEditorDialog(
                                     clearErrors()
                                     if (protoKey == "http") {
                                         udpEnabled = false
-                                    } else if (!isEditing || prevProto == "http") {
+                                    } else if (!hasBaseSource || prevProto == "http") {
                                         udpEnabled = true
                                     }
-                                    when (protoKey) {
-                                        "ss" -> {
-                                            if (cipherOrEnc.isBlank() || cipherOrEnc == "none" || cipherOrEnc == "auto") {
-                                                cipherOrEnc = "aes-256-gcm"
-                                            }
-                                        }
-                                        "vmess" -> {
-                                            if (cipherOrEnc !in setOf("auto", "aes-128-gcm", "chacha20-poly1305", "none", "zero")) {
-                                                cipherOrEnc = "auto"
-                                            }
-                                        }
-                                        "vless" -> {
-                                            if (cipherOrEnc in setOf("aes-256-gcm", "auto", "aes-128-gcm", "chacha20-poly1305", "chacha20-ietf-poly1305") ||
-                                                cipherOrEnc.startsWith("2022-")
-                                            ) {
-                                                cipherOrEnc = "none"
-                                            }
-                                            tlsEnabled = true
-                                        }
-                                        "trojan", "anytls", "hysteria2", "tuic" -> {
-                                            tlsEnabled = true
-                                        }
+                                    cipherOrEnc = NodeEditorSupport.resolveCipherOnProtocolSwitch(
+                                        targetProto = protoKey,
+                                        currentCipherOrEnc = cipherOrEnc,
+                                        existingNode = existingNode,
+                                    )
+                                    if (protoKey in setOf("vless", "trojan", "anytls", "hysteria2", "tuic")) {
+                                        tlsEnabled = true
                                     }
                                 }
                             },
@@ -1456,7 +1435,7 @@ fun NodeEditorDialog(
                         Text(
                             when {
                                 protoSwitchedOnEdit && !isAuthOptional -> "密码 / UUID（切换协议需重新填写）"
-                                isEditing -> "密码 / UUID（留空保留原密钥）"
+                                hasBaseSource -> "密码 / UUID（留空保留原密钥）"
                                 selectedProto == "vless" -> "VLESS UUID"
                                 selectedProto == "vmess" -> "VMess UUID"
                                 selectedProto == "tuic" -> "TUIC UUID"
@@ -1481,7 +1460,7 @@ fun NodeEditorDialog(
                         enabled = !isSaving,
                         label = {
                             Text(
-                                if (isEditing && !protoSwitchedOnEdit) {
+                                if (canPreserveSourceSecrets) {
                                     "TUIC 密码（留空保留原密码）"
                                 } else {
                                     "TUIC 密码（无密码可留空）"
@@ -1507,9 +1486,18 @@ fun NodeEditorDialog(
                                 when (selectedProto) {
                                     "ss" -> "加密算法 (默认 aes-256-gcm / 支持 2022-blake3-*)"
                                     "vmess" -> "VMess AEAD 算法 (auto / aes-128-gcm / chacha20-poly1305 / none / zero)"
-                                    else -> "VLESS Encryption (默认 none)"
+                                    else -> if (canPreserveSourceSecrets && hasRedactedVlessEnc) {
+                                        "VLESS Encryption（留空保留原密钥，填 none 关闭）"
+                                    } else {
+                                        "VLESS Encryption (默认 none)"
+                                    }
                                 },
                             )
+                        },
+                        placeholder = if (selectedProto == "vless" && canPreserveSourceSecrets && hasRedactedVlessEnc) {
+                            { Text("留空保留原加密密钥，填 none 关闭加密") }
+                        } else {
+                            null
                         },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
@@ -1569,7 +1557,7 @@ fun NodeEditorDialog(
                             enabled = !isSaving,
                             label = {
                                 Text(
-                                    if (isEditing && !protoSwitchedOnEdit && existingNode?.realityPublicKey == "***REDACTED***") {
+                                    if (canPreserveSourceSecrets && existingNode?.realityPublicKey == NodeEditorSupport.REDACTED_SECRET) {
                                         "REALITY Public Key (pbk，留空保留原公钥)"
                                     } else {
                                         "REALITY Public Key (pbk)"
@@ -1588,13 +1576,24 @@ fun NodeEditorDialog(
                             enabled = !isSaving,
                             label = {
                                 Text(
-                                    if (isEditing && !protoSwitchedOnEdit && existingNode?.realityShortId == "***REDACTED***") {
+                                    if (canPreserveSourceSecrets && existingNode?.realityShortId == NodeEditorSupport.REDACTED_SECRET) {
                                         "REALITY Short ID (sid，留空保留原 sid)"
                                     } else {
                                         "REALITY Short ID (sid，可选十六进制)"
                                     },
                                 )
                             },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            value = realitySpiderX,
+                            onValueChange = {
+                                realitySpiderX = it
+                                clearErrors()
+                            },
+                            enabled = !isSaving,
+                            label = { Text("REALITY SpiderX (spx，可选，如 /)") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
@@ -1645,7 +1644,9 @@ fun NodeEditorDialog(
                             enabled = !isSaving,
                             label = {
                                 Text(
-                                    if (isEditing && !protoSwitchedOnEdit && existingRawObj?.optString("obfs-password", "") == "***REDACTED***") {
+                                    if (canPreserveSourceSecrets &&
+                                        existingRawObj?.optString("obfs-password", "") == NodeEditorSupport.REDACTED_SECRET
+                                    ) {
                                         "Salamander 混淆密码（留空保留原密码）"
                                     } else {
                                         "Salamander 混淆密码"
@@ -1732,7 +1733,7 @@ fun NodeEditorDialog(
                                 clearErrors()
                             },
                         )
-                        Text("启用 QUIC 0-RTT 握手", style = MaterialTheme.typography.bodySmall)
+                        Text("启用 QUIC 0-RTT 握手 (reduce-rtt)", style = MaterialTheme.typography.bodySmall)
                     }
                 }
 
@@ -1910,310 +1911,58 @@ fun NodeEditorDialog(
             Button(
                 enabled = !isSaving,
                 onClick = {
-                    val cleanName = name.trim()
-                    val cleanHost = server.trim()
-                    val port = portText.trim().toIntOrNull() ?: 0
-                    val cleanSec = secret.trim()
-                    if (cleanName.isEmpty() || cleanHost.isEmpty() || port !in 1..65535) {
-                        validationError = "请填写合法的节点名称、服务器地址与端口 (1-65535)"
-                        return@Button
-                    }
-                    if ((!isEditing || protoSwitchedOnEdit) && !isAuthOptional && cleanSec.isEmpty()) {
-                        validationError = if (protoSwitchedOnEdit) {
-                            "切换节点协议后必须重新填写密码或 UUID"
-                        } else {
-                            "新建该协议节点必须填写密码或 UUID"
+                    val draft = NodeEditorSupport.NodeEditorDraft(
+                        selectedProto = selectedProto,
+                        name = name,
+                        server = server,
+                        portText = portText,
+                        username = username,
+                        secret = secret,
+                        tuicPassword = tuicPassword,
+                        cipherOrEnc = cipherOrEnc,
+                        vlessFlow = vlessFlow,
+                        vlessReality = vlessReality,
+                        realityPublicKey = realityPublicKey,
+                        realityShortId = realityShortId,
+                        realitySpiderX = realitySpiderX,
+                        clientFingerprint = clientFingerprint,
+                        hy2Ports = hy2Ports,
+                        hy2ObfsEnabled = hy2ObfsEnabled,
+                        hy2ObfsPassword = hy2ObfsPassword,
+                        hy2Up = hy2Up,
+                        hy2Down = hy2Down,
+                        tuicUdpRelayMode = tuicUdpRelayMode,
+                        tuicCongestion = tuicCongestion,
+                        tuicZeroRtt = tuicZeroRtt,
+                        transportNet = transportNet,
+                        wsPath = wsPath,
+                        wsHost = wsHost,
+                        maxEarlyDataText = maxEarlyDataText,
+                        sni = sni,
+                        alpnText = alpnText,
+                        tlsEnabled = tlsEnabled,
+                        udpEnabled = udpEnabled,
+                        skipCertVerify = skipCertVerify,
+                    )
+                    when (
+                        val result = NodeEditorSupport.validateAndBuildNodeJson(
+                            draft = draft,
+                            existingNode = existingNode,
+                            cloneFromName = if (isCloning) cloneFromName else null,
+                        )
+                    ) {
+                        is NodeEditorSupport.NodeBuildResult.ValidationError -> {
+                            validationError = result.message
                         }
-                        return@Button
-                    }
-                    if (selectedProto == "vless" && vlessReality) {
-                        if (sni.trim().isEmpty()) {
-                            validationError = "启用 VLESS REALITY 时必须填写伪装目标域名 (ServerName)"
-                            return@Button
-                        }
-                        val hadRedactedPbk =
-                            isEditing && !protoSwitchedOnEdit && existingNode?.realityPublicKey == "***REDACTED***"
-                        if (realityPublicKey.trim().isEmpty() && !hadRedactedPbk) {
-                            validationError = "启用 VLESS REALITY 时必须填写服务端公钥 (Public Key)"
-                            return@Button
-                        }
-                    }
-                    if (selectedProto == "hysteria2" && hy2ObfsEnabled) {
-                        val hadRedactedObfsPass =
-                            isEditing && !protoSwitchedOnEdit && existingRawObj?.optString("obfs-password", "") == "***REDACTED***"
-                        if (hy2ObfsPassword.trim().isEmpty() && !hadRedactedObfsPass) {
-                            validationError = "启用 Salamander 混淆时必须填写混淆密码"
-                            return@Button
-                        }
-                    }
-                    val parsedEarlyData = if (supportsWs && transportNet == "ws") {
-                        val rawEarly = maxEarlyDataText.trim().ifEmpty { "0" }.toIntOrNull()
-                        if (rawEarly == null || rawEarly !in 0..65535) {
-                            validationError = "0-RTT Early Data 字节数需为 0 - 65535 之间的整数"
-                            return@Button
-                        }
-                        rawEarly
-                    } else {
-                        0
-                    }
-                    validationError = null
-
-                    // When editing an existing node of the same protocol, clone its raw JSON object so
-                    // advanced fields (`flow`, AnyTLS session-pool intervals, HTTP `headers`, extra
-                    // `ws-opts.headers`, custom `early-data-header-name`) are never wiped on save!
-                    val baseJson = if (isEditing && !protoSwitchedOnEdit && existingRawObj != null) {
-                        JSONObject(existingRawObj.toString())
-                    } else {
-                        JSONObject()
-                    }
-                    val json = baseJson.apply {
-                        put("type", selectedProto)
-                        put("name", cleanName)
-                        put("server", cleanHost)
-                        put("port", port)
-                        if (selectedProto != "http") {
-                            put("udp", udpEnabled)
-                        } else {
-                            remove("udp")
-                        }
-                        val applyAlpn = {
-                            val parsedAlpn = alpnText
-                                .split(',')
-                                .map { it.trim() }
-                                .filter { it.isNotEmpty() }
-                            if (parsedAlpn.isNotEmpty()) {
-                                put("alpn", JSONArray(parsedAlpn))
+                        is NodeEditorSupport.NodeBuildResult.Success -> {
+                            validationError = null
+                            if (isCloning && onSaveClone != null) {
+                                onSaveClone(cloneFromName!!, result.json, autoSelect)
                             } else {
-                                remove("alpn")
-                            }
-                        }
-                        val applyWsOpts = {
-                            if (supportsWs && transportNet == "ws") {
-                                put("network", "ws")
-                                remove("transport")
-                                val prevWs = optJSONObject("ws-opts")
-                                val wsObj = if (prevWs != null) JSONObject(prevWs.toString()) else JSONObject()
-                                val cleanPath = wsPath.trim().ifEmpty { "/" }
-                                wsObj.put("path", if (cleanPath.startsWith("/")) cleanPath else "/$cleanPath")
-                                val prevHeaders = wsObj.optJSONObject("headers")
-                                val headersObj = if (prevHeaders != null) JSONObject(prevHeaders.toString()) else JSONObject()
-                                if (wsHost.trim().isNotEmpty()) {
-                                    headersObj.remove("host")
-                                    headersObj.put("Host", wsHost.trim())
-                                } else {
-                                    headersObj.remove("Host")
-                                    headersObj.remove("host")
-                                }
-                                if (headersObj.length() > 0) {
-                                    wsObj.put("headers", headersObj)
-                                } else {
-                                    wsObj.remove("headers")
-                                }
-                                if (parsedEarlyData > 0) {
-                                    wsObj.put("max-early-data", parsedEarlyData)
-                                    if (wsObj.optString("early-data-header-name", "").isBlank()) {
-                                        wsObj.put("early-data-header-name", "Sec-WebSocket-Protocol")
-                                    }
-                                } else {
-                                    wsObj.remove("max-early-data")
-                                    wsObj.remove("early-data-header-name")
-                                }
-                                put("ws-opts", wsObj)
-                            } else {
-                                put("network", "tcp")
-                                remove("transport")
-                                remove("ws-opts")
-                            }
-                        }
-                        when (selectedProto) {
-                            "ss" -> {
-                                put("cipher", cipherOrEnc.trim().ifEmpty { "aes-256-gcm" })
-                                put("password", cleanSec.ifEmpty { "***REDACTED***" })
-                            }
-                            "vless" -> {
-                                put("uuid", cleanSec.ifEmpty { "00000000-0000-0000-0000-000000000000" })
-                                if (vlessFlow.trim().isNotEmpty()) {
-                                    put("flow", vlessFlow.trim())
-                                } else {
-                                    remove("flow")
-                                }
-                                if (vlessReality) {
-                                    put("encryption", "none")
-                                    put("tls", true)
-                                    put("skip-cert-verify", false)
-                                    remove("alpn")
-                                    val pbkVal = if (realityPublicKey.trim().isNotEmpty()) {
-                                        realityPublicKey.trim()
-                                    } else {
-                                        "***REDACTED***"
-                                    }
-                                    val realityObj = JSONObject().apply {
-                                        put("public-key", pbkVal)
-                                        val sidTrim = realityShortId.trim()
-                                        if (sidTrim.isNotEmpty()) {
-                                            put("short-id", sidTrim)
-                                        } else if (isEditing && !protoSwitchedOnEdit && existingNode?.realityShortId == "***REDACTED***") {
-                                            put("short-id", "***REDACTED***")
-                                        }
-                                    }
-                                    put("reality-opts", realityObj)
-                                    if (clientFingerprint.trim().isNotEmpty()) {
-                                        put("client-fingerprint", clientFingerprint.trim())
-                                    } else {
-                                        remove("client-fingerprint")
-                                    }
-                                } else {
-                                    remove("reality-opts")
-                                    val prevEnc = existingNode?.encryption ?: "none"
-                                    val finalEnc = if (cipherOrEnc.trim().isEmpty() && prevEnc == "***REDACTED***") {
-                                        "***REDACTED***"
-                                    } else {
-                                        cipherOrEnc.trim().ifEmpty { "none" }
-                                    }
-                                    put("encryption", finalEnc)
-                                    put("tls", tlsEnabled)
-                                    put("skip-cert-verify", skipCertVerify)
-                                    applyAlpn()
-                                }
-                                if (sni.trim().isNotEmpty()) {
-                                    put("servername", sni.trim())
-                                    remove("sni")
-                                } else {
-                                    remove("servername")
-                                    remove("sni")
-                                }
-                                applyWsOpts()
-                            }
-                            "vmess" -> {
-                                put("uuid", cleanSec.ifEmpty { "00000000-0000-0000-0000-000000000000" })
-                                put("alterId", 0)
-                                put("cipher", cipherOrEnc.trim().ifEmpty { "auto" })
-                                put("tls", tlsEnabled)
-                                if (sni.trim().isNotEmpty()) {
-                                    put("servername", sni.trim())
-                                    remove("sni")
-                                } else {
-                                    remove("servername")
-                                    remove("sni")
-                                }
-                                put("skip-cert-verify", skipCertVerify)
-                                applyAlpn()
-                                applyWsOpts()
-                            }
-                            "trojan" -> {
-                                put("password", cleanSec.ifEmpty { "***REDACTED***" })
-                                put("tls", tlsEnabled)
-                                if (sni.trim().isNotEmpty()) {
-                                    put("sni", sni.trim())
-                                    remove("servername")
-                                } else {
-                                    remove("sni")
-                                    remove("servername")
-                                }
-                                put("skip-cert-verify", skipCertVerify)
-                                applyAlpn()
-                                applyWsOpts()
-                            }
-                            "hysteria2" -> {
-                                put("password", cleanSec.ifEmpty { "***REDACTED***" })
-                                if (hy2Ports.trim().isNotEmpty()) {
-                                    put("ports", hy2Ports.trim())
-                                } else {
-                                    remove("ports")
-                                }
-                                if (hy2ObfsEnabled) {
-                                    put("obfs", "salamander")
-                                    val obfsPass = hy2ObfsPassword.trim().ifEmpty { "***REDACTED***" }
-                                    put("obfs-password", obfsPass)
-                                } else {
-                                    remove("obfs")
-                                    remove("obfs-password")
-                                }
-                                if (hy2Up.trim().isNotEmpty()) {
-                                    put("up", hy2Up.trim())
-                                } else {
-                                    remove("up")
-                                }
-                                if (hy2Down.trim().isNotEmpty()) {
-                                    put("down", hy2Down.trim())
-                                } else {
-                                    remove("down")
-                                }
-                                if (sni.trim().isNotEmpty()) {
-                                    put("sni", sni.trim())
-                                    remove("servername")
-                                } else {
-                                    remove("sni")
-                                    remove("servername")
-                                }
-                                put("skip-cert-verify", skipCertVerify)
-                                applyAlpn()
-                            }
-                            "tuic" -> {
-                                put("uuid", cleanSec.ifEmpty { "00000000-0000-0000-0000-000000000000" })
-                                val cleanTuicPass = tuicPassword.trim()
-                                val hadRedactedTuicPass =
-                                    isEditing && !protoSwitchedOnEdit && existingRawObj?.optString("password", "") == "***REDACTED***"
-                                if (cleanTuicPass.isNotEmpty()) {
-                                    put("password", cleanTuicPass)
-                                } else if (hadRedactedTuicPass) {
-                                    put("password", "***REDACTED***")
-                                } else {
-                                    put("password", "")
-                                }
-                                put("udp-relay-mode", tuicUdpRelayMode.trim().ifEmpty { "native" })
-                                put("congestion-controller", tuicCongestion.trim().ifEmpty { "bbr" })
-                                put("zero-rtt-handshake", tuicZeroRtt)
-                                if (sni.trim().isNotEmpty()) {
-                                    put("sni", sni.trim())
-                                    remove("servername")
-                                } else {
-                                    remove("sni")
-                                    remove("servername")
-                                }
-                                put("skip-cert-verify", skipCertVerify)
-                                applyAlpn()
-                            }
-                            "anytls" -> {
-                                put("password", cleanSec.ifEmpty { "***REDACTED***" })
-                                if (sni.trim().isNotEmpty()) {
-                                    put("sni", sni.trim())
-                                    remove("servername")
-                                } else {
-                                    remove("sni")
-                                    remove("servername")
-                                }
-                                put("skip-cert-verify", skipCertVerify)
-                                applyAlpn()
-                            }
-                            "socks5", "http" -> {
-                                if (username.trim().isNotEmpty()) {
-                                    put("username", username.trim())
-                                } else {
-                                    remove("username")
-                                }
-                                val hadSavedPassword = existingRawObj?.optString("password", "")?.isNotEmpty() == true ||
-                                    (existingRawObj == null && username.trim().isNotEmpty())
-                                if (cleanSec.isNotEmpty()) {
-                                    put("password", cleanSec)
-                                } else if (isEditing && !protoSwitchedOnEdit && hadSavedPassword) {
-                                    put("password", "***REDACTED***")
-                                } else {
-                                    remove("password")
-                                }
-                                put("tls", tlsEnabled)
-                                if (sni.trim().isNotEmpty()) {
-                                    put("sni", sni.trim())
-                                    remove("servername")
-                                } else {
-                                    remove("sni")
-                                    remove("servername")
-                                }
-                                put("skip-cert-verify", skipCertVerify)
+                                onSave(if (isEditing) existingNode?.name else null, result.json, autoSelect)
                             }
                         }
                     }
-                    onSave(existingNode?.name, json, autoSelect)
                 },
             ) {
                 if (isSaving) {
@@ -2224,7 +1973,13 @@ fun NodeEditorDialog(
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                 }
-                Text(if (isSaving) "保存中…" else "保存")
+                Text(
+                    when {
+                        isSaving -> "保存中…"
+                        isCloning -> "保存副本"
+                        else -> "保存"
+                    },
+                )
             }
         },
         dismissButton = {
@@ -2236,65 +1991,422 @@ fun NodeEditorDialog(
 }
 
 @Composable
-private fun NodeQrInfoDialog(
+private fun NodeExportDialog(
     node: ProxyNodeItem,
+    onExportNode: suspend (nodeName: String, includeSensitive: Boolean) -> Result<ExportedNodeUi>,
+    onCopyTextToClipboard: (label: String, text: String, sensitive: Boolean, toastMessage: String) -> Unit,
+    onSharePlainText: (subject: String, text: String, chooserTitle: String) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    // Note: Saved nodes intentionally redact secrets in UI memory (`***REDACTED***`) to prevent
-    // accidental credential exfiltration; QR encodes redacted endpoint metadata safely.
-    val summary = remember(node) {
-        JSONObject()
-            .put("name", node.name)
-            .put("type", node.type)
-            .put("server", node.server)
-            .put("port", node.port)
-            .toString()
-    }
-    val qrBitmap = remember(summary) {
-        runCatching {
-            val (pixels, dim) = NodeImportSupport.encodeQrCodeToArgbPixels(summary, dimension = 420)
-            Bitmap.createBitmap(dim, dim, Bitmap.Config.ARGB_8888).apply {
-                setPixels(pixels, 0, dim, 0, 0, dim, dim)
+    val extColors = LocalRustClashColors.current
+    val stackActionButtons = LocalConfiguration.current.screenWidthDp < 360 ||
+        LocalDensity.current.fontScale >= 1.2f
+    val maxDialogBodyHeight = (LocalConfiguration.current.screenHeightDp * 0.64f).coerceAtLeast(240f).dp
+
+    var includeSensitive by remember(node.name) { mutableStateOf(true) }
+    var retryNonce by remember(node.name) { mutableIntStateOf(0) }
+    var sensitivePayload by remember(node.name) { mutableStateOf<ExportedNodeUi?>(null) }
+    var redactedPayload by remember(node.name) { mutableStateOf<ExportedNodeUi?>(null) }
+    var isLoading by remember(node.name) { mutableStateOf(true) }
+    var errorMessage by remember(node.name) { mutableStateOf<String?>(null) }
+
+    val activePayload = if (includeSensitive) sensitivePayload else redactedPayload
+
+    LaunchedEffect(node.name, includeSensitive, retryNonce) {
+        val cached = if (includeSensitive) sensitivePayload else redactedPayload
+        if (cached != null) {
+            isLoading = false
+            errorMessage = null
+            return@LaunchedEffect
+        }
+        isLoading = true
+        errorMessage = null
+        val res = onExportNode(node.name, includeSensitive)
+        res.onSuccess { exported ->
+            if (includeSensitive) {
+                sensitivePayload = exported
+            } else {
+                redactedPayload = exported
             }
-        }.getOrNull()
+            errorMessage = null
+        }.onFailure { err ->
+            errorMessage = err.message ?: "导出节点失败"
+        }
+        isLoading = false
+    }
+
+    val qrContent = remember(activePayload, includeSensitive, node) {
+        when {
+            activePayload == null -> null
+            activePayload.uri.isNotBlank() -> activePayload.uri
+            !includeSensitive -> JSONObject()
+                .put("name", node.name)
+                .put("type", node.type)
+                .put("server", node.server)
+                .put("port", node.port)
+                .toString()
+            else -> null
+        }
+    }
+
+    var qrBitmap by remember(node.name) { mutableStateOf<Bitmap?>(null) }
+    var qrTooLarge by remember(node.name) { mutableStateOf(false) }
+    var qrEncodedContent by remember(node.name) { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(qrContent) {
+        if (qrContent.isNullOrBlank()) {
+            qrBitmap = null
+            qrTooLarge = false
+            qrEncodedContent = null
+            return@LaunchedEffect
+        }
+        if (qrEncodedContent == qrContent && (qrBitmap != null || qrTooLarge)) {
+            return@LaunchedEffect
+        }
+        qrBitmap = null
+        qrTooLarge = false
+        val (bmp, overflow) = withContext(Dispatchers.Default) {
+            val dim = if (qrContent.length > 600) 600 else 440
+            runCatching {
+                val (pixels, actualDim) = NodeImportSupport.encodeQrCodeToArgbPixels(qrContent, dimension = dim)
+                Bitmap.createBitmap(actualDim, actualDim, Bitmap.Config.ARGB_8888).apply {
+                    setPixels(pixels, 0, actualDim, 0, 0, actualDim, actualDim)
+                } to false
+            }.getOrElse {
+                null to true
+            }
+        }
+        qrBitmap = bmp
+        qrTooLarge = overflow
+        qrEncodedContent = qrContent
     }
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+        modifier = Modifier
+            .fillMaxWidth(0.92f)
+            .widthIn(max = 520.dp),
         title = {
-            Text(
-                text = node.name,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "导出 / 分享节点",
+                    style = MaterialTheme.typography.titleLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "${node.name} · ${node.protocolDisplay} · ${NodeImportSupport.formatHostPort(node.server, node.port)}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         },
         text = {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(max = maxDialogBodyHeight)
                     .verticalScroll(rememberScrollState()),
             ) {
-                if (qrBitmap != null) {
-                    Image(
-                        bitmap = qrBitmap.asImageBitmap(),
-                        contentDescription = "节点二维码",
-                        modifier = Modifier.size(200.dp),
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    FilterChip(
+                        selected = includeSensitive,
+                        onClick = {
+                            if (!includeSensitive) {
+                                errorMessage = null
+                                isLoading = sensitivePayload == null
+                                includeSensitive = true
+                            }
+                        },
+                        label = {
+                            Text(
+                                text = "完整分享码（可导入）",
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
+                        modifier = Modifier.weight(1f),
                     )
-                    Spacer(modifier = Modifier.height(10.dp))
+                    FilterChip(
+                        selected = !includeSensitive,
+                        onClick = {
+                            if (includeSensitive) {
+                                errorMessage = null
+                                isLoading = redactedPayload == null
+                                includeSensitive = false
+                            }
+                        },
+                        label = {
+                            Text(
+                                text = "脱敏信息（无密钥）",
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
                 }
-                Text(
-                    text = "${node.protocolDisplay} · ${NodeImportSupport.formatHostPort(node.server, node.port)}",
-                    style = MaterialTheme.typography.bodyMedium,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "出于安全保护，已保存节点的密码与密钥不会明文暴露在界面二维码中。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+
+                if (includeSensitive) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = extColors.amberContainer,
+                        border = BorderStroke(1.dp, extColors.amber.copy(alpha = 0.5f)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.Top,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.WarningAmber,
+                                contentDescription = null,
+                                tint = extColors.onAmberContainer,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = "包含节点密钥/密码，请勿公开分享；扫码或复制链接可直接导入 v2rayNG / Xray / RustClash。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = extColors.onAmberContainer,
+                            )
+                        }
+                    }
+                } else {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = extColors.cardSubtle,
+                        border = BorderStroke(1.dp, extColors.hairline),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = "当前为脱敏模式，密码与密钥已替换为 ***REDACTED***，仅适合排障展示，不可直接跨设备导入。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(10.dp),
+                        )
+                    }
+                }
+
+                when {
+                    isLoading -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(216.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(28.dp),
+                                    strokeWidth = 2.5.dp,
+                                    color = extColors.emerald,
+                                )
+                                Text(
+                                    text = "正在生成导出信息…",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                    errorMessage != null -> {
+                        ModalInlineErrorBanner(
+                            message = errorMessage!!,
+                            onDismiss = null,
+                        )
+                        OutlinedButton(onClick = { retryNonce++ }) {
+                            Text("重试")
+                        }
+                    }
+                    activePayload == null -> {
+                        OutlinedButton(onClick = { retryNonce++ }) {
+                            Text("重试")
+                        }
+                    }
+                    else -> {
+                        val displayQrBitmap = if (qrEncodedContent == qrContent) qrBitmap else null
+                        val displayQrTooLarge = qrEncodedContent == qrContent && qrTooLarge
+                        val isEncodingQr = !qrContent.isNullOrBlank() && qrEncodedContent != qrContent
+                        if (displayQrBitmap != null) {
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = Color.White,
+                                border = BorderStroke(1.dp, extColors.hairline),
+                            ) {
+                                Image(
+                                    bitmap = displayQrBitmap.asImageBitmap(),
+                                    contentDescription = if (includeSensitive) "节点完整分享二维码" else "节点脱敏信息二维码",
+                                    filterQuality = FilterQuality.None,
+                                    modifier = Modifier
+                                        .padding(10.dp)
+                                        .size(216.dp),
+                                )
+                            }
+                        } else if (isEncodingQr) {
+                            Box(
+                                modifier = Modifier
+                                    .size(236.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(24.dp),
+                                    strokeWidth = 2.dp,
+                                    color = extColors.emerald,
+                                )
+                            }
+                        } else if (displayQrTooLarge) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = extColors.cardSubtle,
+                                border = BorderStroke(1.dp, extColors.hairline),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    text = "该节点分享链接较长（${qrContent?.length ?: 0} 字符），超出二维码容量上限，请直接使用下方按钮复制分享链接或 Clash YAML。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(12.dp),
+                                )
+                            }
+                        }
+
+                        if (activePayload.uri.isNotBlank()) {
+                            val scheme = activePayload.uri.substringBefore("://", missingDelimiterValue = "uri")
+                            Text(
+                                text = "分享链接：$scheme://…（${activePayload.uri.length} 字符）",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+
+                        val isSensitivePayload = !activePayload.redacted
+                        val copyUriToast = if (isSensitivePayload) {
+                            "已复制「${node.name}」分享链接（含密钥，请勿公开分享）"
+                        } else {
+                            "已复制「${node.name}」脱敏分享链接（无密钥）"
+                        }
+                        val copyYamlToast = if (isSensitivePayload) {
+                            "已复制「${node.name}」Clash YAML（含密钥，请勿公开分享）"
+                        } else {
+                            "已复制「${node.name}」脱敏 Clash YAML（无密钥）"
+                        }
+                        val shareText = activePayload.uri.ifBlank { activePayload.yaml }
+
+                        Button(
+                            enabled = activePayload.uri.isNotBlank(),
+                            onClick = {
+                                onCopyTextToClipboard(
+                                    "RustClash Share URI",
+                                    activePayload.uri,
+                                    isSensitivePayload,
+                                    copyUriToast,
+                                )
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                        ) {
+                            Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("复制分享链接", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+
+                        if (stackActionButtons) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                OutlinedButton(
+                                    enabled = activePayload.yaml.isNotBlank(),
+                                    onClick = {
+                                        onCopyTextToClipboard(
+                                            "RustClash Node YAML",
+                                            activePayload.yaml,
+                                            isSensitivePayload,
+                                            copyYamlToast,
+                                        )
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(12.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Description, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("复制 Clash YAML", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                OutlinedButton(
+                                    enabled = shareText.isNotBlank(),
+                                    onClick = {
+                                        onSharePlainText(
+                                            "RustClash 节点：${node.name}",
+                                            shareText,
+                                            "分享节点配置",
+                                        )
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(12.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("系统分享", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        } else {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                OutlinedButton(
+                                    enabled = activePayload.yaml.isNotBlank(),
+                                    onClick = {
+                                        onCopyTextToClipboard(
+                                            "RustClash Node YAML",
+                                            activePayload.yaml,
+                                            isSensitivePayload,
+                                            copyYamlToast,
+                                        )
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(12.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Description, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("复制 Clash YAML", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                OutlinedButton(
+                                    enabled = shareText.isNotBlank(),
+                                    onClick = {
+                                        onSharePlainText(
+                                            "RustClash 节点：${node.name}",
+                                            shareText,
+                                            "分享节点配置",
+                                        )
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(12.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("系统分享", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+                    }
+                }
             }
         },
         confirmButton = {

@@ -1,23 +1,29 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ApiHttpError,
   androidBridge,
   clashApi,
   importActiveNodes,
   readClipboardText,
   testProxyDelay,
   upsertActiveNode,
+  writeClipboardText,
 } from "../api";
 import {
   BoltIcon,
+  CheckIcon,
   ChevronDownIcon,
   ChevronRightIcon,
   CloseIcon,
+  CopyIcon,
+  ExportIcon,
   PlusIcon,
   SearchIcon,
 } from "../components/Icons";
 import { useI18n } from "../i18n";
 import type {
   ConfigSnapshot,
+  ExportedNodePayload,
   ProxyInfo,
   ProxyNodeConfigPayload,
 } from "../types";
@@ -31,6 +37,11 @@ import {
   prettyProtocolLabel,
   protocolBadgeVariant,
 } from "../utils/format";
+import {
+  canManageProxyCard,
+  resolveExportWithFallback,
+  suggestClonedNodeName,
+} from "../utils/nodeClone.mjs";
 import {
   requiresVlessTcpTransport,
   resolveTransportOnVlessFlowChange,
@@ -114,10 +125,25 @@ export const ProxiesView: React.FC<ProxiesViewProps> = ({
   const [editingOriginalName, setEditingOriginalName] = useState<string | null>(
     null,
   );
+  const [cloneFromNodeName, setCloneFromNodeName] = useState<string | null>(
+    null,
+  );
   const [editingOriginalProto, setEditingOriginalProto] =
     useState<NodeProto | null>(null);
   const [editingOriginalNode, setEditingOriginalNode] =
     useState<ProxyNodeConfigPayload | null>(null);
+
+  // Export modal state
+  const [exportModalNodeName, setExportModalNodeName] = useState<string | null>(
+    null,
+  );
+  const [exportLoading, setExportLoading] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [exportData, setExportData] = useState<ExportedNodePayload | null>(null);
+  const [exportRedactedFallback, setExportRedactedFallback] = useState(false);
+  const [exportCopiedField, setExportCopiedField] = useState<
+    "uri" | "yaml" | null
+  >(null);
 
   // Paste tab
   const [pasteInput, setPasteInput] = useState("");
@@ -210,11 +236,17 @@ export const ProxiesView: React.FC<ProxiesViewProps> = ({
 
   const groupRefs = useRef<Record<string, HTMLElement | null>>({});
   const mountedRef = useRef(true);
+  const exportReqSeqRef = useRef(0);
+  const exportCopiedTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (exportCopiedTimerRef.current !== null) {
+        window.clearTimeout(exportCopiedTimerRef.current);
+        exportCopiedTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -312,6 +344,7 @@ export const ProxiesView: React.FC<ProxiesViewProps> = ({
 
   const resetManualForm = useCallback(() => {
     setEditingOriginalName(null);
+    setCloneFromNodeName(null);
     setEditingOriginalProto(null);
     setEditingOriginalNode(null);
     setProto("vless");
@@ -401,15 +434,13 @@ export const ProxiesView: React.FC<ProxiesViewProps> = ({
     }
   }, [openAddModalSignal, openCreateModal]);
 
-  const openEditModal = (node: ProxyNodeConfigPayload) => {
-    resetManualForm();
-    setModalError(null);
-    setEditingOriginalName(node.name);
-    setEditingOriginalProto(node.type);
-    setEditingOriginalNode(node);
+  const populateFormFromNode = (
+    node: ProxyNodeConfigPayload,
+    targetName: string,
+  ) => {
     setModalMode("manual");
     setProto(node.type);
-    setNodeName(node.name);
+    setNodeName(targetName);
     setServerHost(node.server);
     setServerPort(String(node.port));
     setUdpEnabled("udp" in node ? (node.udp ?? true) : false);
@@ -550,8 +581,123 @@ export const ProxiesView: React.FC<ProxiesViewProps> = ({
       setProxySni(node.sni ?? "");
       setProxySkipVerify(Boolean(node["skip-cert-verify"]));
     }
+  };
+
+  const openEditModal = (node: ProxyNodeConfigPayload) => {
+    resetManualForm();
+    setModalError(null);
+    setEditingOriginalName(node.name);
+    setCloneFromNodeName(null);
+    setEditingOriginalProto(node.type);
+    setEditingOriginalNode(node);
+    populateFormFromNode(node, node.name);
     setModalOpen(true);
   };
+
+  const openCloneModal = (node: ProxyNodeConfigPayload) => {
+    resetManualForm();
+    setModalError(null);
+    const existingNames = [
+      ...activeNodes.map((item) => item.name),
+      ...Object.keys(proxies),
+    ];
+    const suggestedName = suggestClonedNodeName(node.name, existingNames);
+    setEditingOriginalName(null);
+    setCloneFromNodeName(node.name);
+    setEditingOriginalProto(node.type);
+    setEditingOriginalNode(node);
+    populateFormFromNode(node, suggestedName);
+    setModalOpen(true);
+  };
+
+  const closeExportModal = useCallback(() => {
+    exportReqSeqRef.current += 1;
+    if (exportCopiedTimerRef.current !== null) {
+      window.clearTimeout(exportCopiedTimerRef.current);
+      exportCopiedTimerRef.current = null;
+    }
+    setExportModalNodeName(null);
+    setExportLoading(false);
+    setExportError(null);
+    setExportData(null);
+    setExportRedactedFallback(false);
+    setExportCopiedField(null);
+  }, []);
+
+  useEffect(() => {
+    if (!exportModalNodeName) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        closeExportModal();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [exportModalNodeName, closeExportModal]);
+
+  const openExportModal = useCallback(async (targetName: string) => {
+    const reqId = exportReqSeqRef.current + 1;
+    exportReqSeqRef.current = reqId;
+    if (exportCopiedTimerRef.current !== null) {
+      window.clearTimeout(exportCopiedTimerRef.current);
+      exportCopiedTimerRef.current = null;
+    }
+    setExportModalNodeName(targetName);
+    setExportLoading(true);
+    setExportError(null);
+    setExportData(null);
+    setExportRedactedFallback(false);
+    setExportCopiedField(null);
+
+    try {
+      const { payload, fellBackToRedacted } = await resolveExportWithFallback(
+        (name, includeSensitive) =>
+          clashApi.exportActiveNode(name, includeSensitive),
+        targetName,
+        (err) => err instanceof ApiHttpError && err.status === 403,
+      );
+      if (!mountedRef.current || exportReqSeqRef.current !== reqId) return;
+      setExportData(payload);
+      setExportRedactedFallback(fellBackToRedacted);
+    } catch (err) {
+      if (!mountedRef.current || exportReqSeqRef.current !== reqId) return;
+      setExportError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (mountedRef.current && exportReqSeqRef.current === reqId) {
+        setExportLoading(false);
+      }
+    }
+  }, []);
+
+  const handleCopyExportField = useCallback(
+    async (field: "uri" | "yaml", text: string) => {
+      if (!text.trim()) return;
+      setExportError(null);
+      try {
+        await writeClipboardText(text);
+        if (!mountedRef.current) return;
+        setExportCopiedField(field);
+        if (exportCopiedTimerRef.current !== null) {
+          window.clearTimeout(exportCopiedTimerRef.current);
+        }
+        exportCopiedTimerRef.current = window.setTimeout(() => {
+          if (mountedRef.current) {
+            setExportCopiedField((cur) => (cur === field ? null : cur));
+          }
+          exportCopiedTimerRef.current = null;
+        }, 2200);
+      } catch {
+        if (!mountedRef.current) return;
+        setExportError(
+          tr(
+            "无法写入剪贴板，请直接点击下方文本框全选并按 Ctrl+C / Cmd+C 复制。",
+            "Could not write to clipboard — select the text below and press Ctrl+C / Cmd+C manually.",
+          ),
+        );
+      }
+    },
+    [tr],
+  );
 
   const latestDelay = (name: string): number | undefined => {
     const info = proxies[name];
@@ -792,6 +938,14 @@ export const ProxiesView: React.FC<ProxiesViewProps> = ({
     if (!cleanName) {
       throw new Error(tr("请填写节点名称", "Node name is required"));
     }
+    if (cloneFromNodeName && !editingOriginalName && cleanName === cloneFromNodeName) {
+      throw new Error(
+        tr(
+          "副本节点名称不能与原节点相同，请修改名称",
+          "Duplicated node name must be different from the source node",
+        ),
+      );
+    }
     if (!cleanHost) {
       throw new Error(tr("请填写服务器地址", "Server address is required"));
     }
@@ -800,8 +954,10 @@ export const ProxiesView: React.FC<ProxiesViewProps> = ({
         tr("端口必须在 1 到 65535 之间", "Port must be between 1 and 65535"),
       );
     }
-    const isEditing = Boolean(editingOriginalName);
-    const sameProto = isEditing && editingOriginalProto === proto;
+    const hasCredentialSource = Boolean(
+      editingOriginalName || cloneFromNodeName,
+    );
+    const sameProto = hasCredentialSource && editingOriginalProto === proto;
 
     if (proto === "ss") {
       const pass = ssPassword.trim();
@@ -1144,6 +1300,7 @@ export const ProxiesView: React.FC<ProxiesViewProps> = ({
         payload,
         editingOriginalName,
         autoSelectManual,
+        cloneFromNodeName,
       );
       await onRefreshProxies();
       setActiveNodes(res.nodes);
@@ -1152,10 +1309,15 @@ export const ProxiesView: React.FC<ProxiesViewProps> = ({
         ok: true,
         text: editingOriginalName
           ? tr(`已更新节点「${payload.name}」`, `Updated node '${payload.name}'`)
-          : tr(
-              `已添加手动节点「${payload.name}」（订阅更新时自动保留）`,
-              `Added manual node '${payload.name}' (protected across updates)`,
-            ),
+          : cloneFromNodeName
+            ? tr(
+                `已复制节点「${cloneFromNodeName}」为「${payload.name}」（订阅更新时自动保留）`,
+                `Duplicated '${cloneFromNodeName}' as '${payload.name}' (protected across updates)`,
+              )
+            : tr(
+                `已添加手动节点「${payload.name}」（订阅更新时自动保留）`,
+                `Added manual node '${payload.name}' (protected across updates)`,
+              ),
       });
     } catch (err) {
       setModalError(err instanceof Error ? err.message : String(err));
@@ -1238,6 +1400,15 @@ export const ProxiesView: React.FC<ProxiesViewProps> = ({
     }
     return filtered;
   };
+
+  const isCloning = Boolean(cloneFromNodeName && !editingOriginalName);
+  const canPreserveCredentials = Boolean(
+    (editingOriginalName || cloneFromNodeName) && editingOriginalProto === proto,
+  );
+  const keepSecretPlaceholder = (zhField: string, enField: string) =>
+    isCloning
+      ? tr(`留空继承原节点${zhField}`, `Leave blank to inherit ${enField}`)
+      : tr(`留空保持原${zhField}`, `Leave blank to keep saved ${enField}`);
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 13 }}>
@@ -1373,8 +1544,8 @@ export const ProxiesView: React.FC<ProxiesViewProps> = ({
               </div>
               <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
                 {tr(
-                  "编辑、删除或清理当前配置中的节点。手动新增的节点在订阅更新时会自动保留。",
-                  "Edit, remove, or deduplicate nodes. Manually added nodes are preserved when subscriptions refresh.",
+                  "复制、导出、编辑、删除或清理当前配置中的节点。手动新增或复制的节点在订阅更新时会自动保留。",
+                  "Duplicate, export, edit, remove, or deduplicate nodes. Manually added or duplicated nodes are preserved when subscriptions refresh.",
                 )}
               </div>
             </div>
@@ -1402,23 +1573,14 @@ export const ProxiesView: React.FC<ProxiesViewProps> = ({
           <div
             style={{
               display: "grid",
-              gridTemplateColumns: "repeat(auto-fill, minmax(260px, 1fr))",
+              gridTemplateColumns: "repeat(auto-fill, minmax(290px, 1fr))",
               gap: 9,
-              maxHeight: 280,
+              maxHeight: 320,
               overflowY: "auto",
             }}
           >
             {activeNodes.map((n) => (
-              <div
-                key={n.name}
-                className="sub-pill-box"
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 8,
-                }}
-              >
+              <div key={n.name} className="sub-pill-box node-manager-card">
                 <div style={{ minWidth: 0 }}>
                   <div
                     style={{
@@ -1444,7 +1606,25 @@ export const ProxiesView: React.FC<ProxiesViewProps> = ({
                     {nodeProtocolBadge(n)} · {n.server}:{n.port}
                   </div>
                 </div>
-                <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                <div className="node-manager-actions">
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => openCloneModal(n)}
+                    title={tr("复制节点（可修改入口）", "Duplicate node")}
+                  >
+                    <CopyIcon size={12.5} />
+                    <span>{tr("复制", "Duplicate")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => void openExportModal(n.name)}
+                    title={tr("导出分享链接与 Clash YAML", "Export Share URI & Clash YAML")}
+                  >
+                    <ExportIcon size={12.5} />
+                    <span>{tr("导出", "Export")}</span>
+                  </button>
                   <button
                     type="button"
                     className="btn btn-sm"
@@ -1614,6 +1794,7 @@ export const ProxiesView: React.FC<ProxiesViewProps> = ({
                       const isSelected = group.now === memberName;
                       const info = proxies[memberName];
                       const cfgNode = nodeByName[memberName];
+                      const canManageCard = canManageProxyCard(cfgNode, info?.type);
                       const protoText = cfgNode
                         ? nodeProtocolBadge(cfgNode, info?.type)
                         : prettyProtocolLabel(info?.type ?? "Node");
@@ -1660,19 +1841,69 @@ export const ProxiesView: React.FC<ProxiesViewProps> = ({
                               minWidth: 0,
                             }}
                           >
-                            <span className="node-name" title={memberName}>
-                              {memberName}
-                            </span>
-                            {isSelected && (
-                              <span
-                                style={{
-                                  width: 8,
-                                  height: 8,
-                                  borderRadius: "50%",
-                                  background: "var(--accent-blue)",
-                                  flexShrink: 0,
-                                }}
-                              />
+                            <div
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                gap: 6,
+                                minWidth: 0,
+                                flex: 1,
+                              }}
+                            >
+                              {isSelected && (
+                                <span
+                                  style={{
+                                    width: 8,
+                                    height: 8,
+                                    borderRadius: "50%",
+                                    background: "var(--accent-blue)",
+                                    flexShrink: 0,
+                                  }}
+                                />
+                              )}
+                              <span className="node-name" title={memberName}>
+                                {memberName}
+                              </span>
+                            </div>
+
+                            {canManageCard && cfgNode && (
+                              <div className="node-tile-actions">
+                                <button
+                                  type="button"
+                                  className="node-tile-icon-btn"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    openCloneModal(cfgNode);
+                                  }}
+                                  onKeyDown={(e) => e.stopPropagation()}
+                                  title={tr("复制节点（可修改入口）", "Duplicate node")}
+                                  aria-label={tr(
+                                    `复制节点 ${memberName}`,
+                                    `Duplicate node ${memberName}`,
+                                  )}
+                                >
+                                  <CopyIcon size={12.5} />
+                                </button>
+                                <button
+                                  type="button"
+                                  className="node-tile-icon-btn"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void openExportModal(cfgNode.name);
+                                  }}
+                                  onKeyDown={(e) => e.stopPropagation()}
+                                  title={tr(
+                                    "导出分享链接 / YAML",
+                                    "Export Share URI / YAML",
+                                  )}
+                                  aria-label={tr(
+                                    `导出节点 ${memberName}`,
+                                    `Export node ${memberName}`,
+                                  )}
+                                >
+                                  <ExportIcon size={12.5} />
+                                </button>
+                              </div>
                             )}
                           </div>
 
@@ -1694,6 +1925,7 @@ export const ProxiesView: React.FC<ProxiesViewProps> = ({
                               type="button"
                               className={`latency-pill tabular ${latencyClass}`}
                               onClick={(e) => void handleProbeSingle(e, memberName)}
+                              onKeyDown={(e) => e.stopPropagation()}
                               title={tr("点击单点测速", "Click to re-test latency")}
                             >
                               {isTesting
@@ -1714,7 +1946,7 @@ export const ProxiesView: React.FC<ProxiesViewProps> = ({
         })
       )}
 
-      {/* Add / Edit Manual Node Modal */}
+      {/* Add / Edit / Clone Manual Node Modal */}
       {modalOpen && (
         <div
           className="modal-backdrop"
@@ -1734,7 +1966,9 @@ export const ProxiesView: React.FC<ProxiesViewProps> = ({
               <div style={{ fontSize: 16.5, fontWeight: 650 }}>
                 {editingOriginalName
                   ? tr(`编辑节点：${editingOriginalName}`, `Edit Node: ${editingOriginalName}`)
-                  : tr("手动添加节点", "Add Manual Node")}
+                  : isCloning
+                    ? tr("复制节点（可修改入口）", "Duplicate Node")
+                    : tr("手动添加节点", "Add Manual Node")}
               </div>
               <button
                 type="button"
@@ -1747,7 +1981,7 @@ export const ProxiesView: React.FC<ProxiesViewProps> = ({
               </button>
             </div>
 
-            {!editingOriginalName && (
+            {!editingOriginalName && !isCloning && (
               <div className="segmented" style={{ alignSelf: "flex-start" }}>
                 <button
                   type="button"
@@ -1774,10 +2008,22 @@ export const ProxiesView: React.FC<ProxiesViewProps> = ({
 
             <div className="banner banner-ok" style={{ fontSize: 12 }}>
               <span>
-                🛡{" "}
-                {tr(
-                  "手动添加的节点会自动独立保存，订阅自动更新时绝不会被覆盖或删除。",
-                  "Manually added nodes are saved independently and will never be overwritten or deleted when subscriptions auto-update.",
+                {isCloning ? (
+                  <>
+                    📋{" "}
+                    {tr(
+                      `正在基于「${cloneFromNodeName}」复制节点，可直接修改名称、服务器地址或端口。留空的密码 / UUID / 密钥将自动继承自原节点，不会修改原节点；副本在订阅更新时自动保留。`,
+                      `Duplicating '${cloneFromNodeName}'. You can change the name, server, or port right away. Blank passwords, UUIDs, and keys will be inherited automatically without modifying the original node; the duplicate is preserved across subscription refreshes.`,
+                    )}
+                  </>
+                ) : (
+                  <>
+                    🛡{" "}
+                    {tr(
+                      "手动添加的节点会自动独立保存，订阅自动更新时绝不会被覆盖或删除。",
+                      "Manually added nodes are saved independently and will never be overwritten or deleted when subscriptions auto-update.",
+                    )}
+                  </>
                 )}
               </span>
             </div>
@@ -1988,8 +2234,8 @@ export const ProxiesView: React.FC<ProxiesViewProps> = ({
                           type="password"
                           className="input mono"
                           placeholder={
-                            editingOriginalName
-                              ? tr("留空保持原密码不变", "Leave blank to keep saved")
+                            canPreserveCredentials
+                              ? keepSecretPlaceholder("密码", "password")
                               : tr("输入连接密码", "Enter password")
                           }
                           value={ssPassword}
@@ -2006,8 +2252,8 @@ export const ProxiesView: React.FC<ProxiesViewProps> = ({
                         <input
                           className="input mono"
                           placeholder={
-                            editingOriginalName
-                              ? tr("留空保持原 UUID", "Leave blank to keep saved")
+                            canPreserveCredentials
+                              ? keepSecretPlaceholder(" UUID", "UUID")
                               : "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
                           }
                           value={vlessUuid}
@@ -2058,8 +2304,8 @@ export const ProxiesView: React.FC<ProxiesViewProps> = ({
                             <input
                               className="input mono"
                               placeholder={
-                                editingOriginalName && vlessRealityHadRedactedPbk
-                                  ? tr("留空保持原公钥", "Leave blank to keep saved")
+                                canPreserveCredentials && vlessRealityHadRedactedPbk
+                                  ? keepSecretPlaceholder("公钥", "public key")
                                   : "Base64URL X25519 Public Key"
                               }
                               value={vlessRealityPbk}
@@ -2073,8 +2319,8 @@ export const ProxiesView: React.FC<ProxiesViewProps> = ({
                             <input
                               className="input mono"
                               placeholder={
-                                editingOriginalName && vlessRealityHadRedactedSid
-                                  ? tr("留空保持原 Short ID", "Leave blank to keep saved")
+                                canPreserveCredentials && vlessRealityHadRedactedSid
+                                  ? keepSecretPlaceholder(" Short ID", "Short ID")
                                   : "01ab23cd"
                               }
                               value={vlessRealitySid}
@@ -2115,7 +2361,11 @@ export const ProxiesView: React.FC<ProxiesViewProps> = ({
                             </label>
                             <input
                               className="input mono"
-                              placeholder="none"
+                              placeholder={
+                                canPreserveCredentials && vlessHadRedactedEnc
+                                  ? keepSecretPlaceholder("加密参数", "encryption")
+                                  : "none"
+                              }
                               value={vlessEncryption}
                               onChange={(e) => setVlessEncryption(e.target.value)}
                             />
@@ -2132,8 +2382,8 @@ export const ProxiesView: React.FC<ProxiesViewProps> = ({
                         <input
                           className="input mono"
                           placeholder={
-                            editingOriginalName
-                              ? tr("留空保持原 UUID", "Leave blank to keep saved")
+                            canPreserveCredentials
+                              ? keepSecretPlaceholder(" UUID", "UUID")
                               : "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
                           }
                           value={vmessUuid}
@@ -2191,8 +2441,8 @@ export const ProxiesView: React.FC<ProxiesViewProps> = ({
                           type="password"
                           className="input mono"
                           placeholder={
-                            editingOriginalName
-                              ? tr("留空保持原密码", "Leave blank to keep saved")
+                            canPreserveCredentials
+                              ? keepSecretPlaceholder("密码", "password")
                               : tr("输入 Hysteria2 密码", "Enter Hysteria2 password")
                           }
                           value={hy2Password}
@@ -2243,8 +2493,8 @@ export const ProxiesView: React.FC<ProxiesViewProps> = ({
                             type="password"
                             className="input mono"
                             placeholder={
-                              editingOriginalName && hy2HadRedactedObfsPass
-                                ? tr("留空保持原混淆密码", "Leave blank to keep saved")
+                              canPreserveCredentials && hy2HadRedactedObfsPass
+                                ? keepSecretPlaceholder("混淆密码", "obfs-password")
                                 : tr("输入混淆密码", "Enter obfs-password")
                             }
                             value={hy2ObfsPassword}
@@ -2284,8 +2534,8 @@ export const ProxiesView: React.FC<ProxiesViewProps> = ({
                         <input
                           className="input mono"
                           placeholder={
-                            editingOriginalName
-                              ? tr("留空保持原 UUID", "Leave blank to keep saved")
+                            canPreserveCredentials
+                              ? keepSecretPlaceholder(" UUID", "UUID")
                               : "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
                           }
                           value={tuicUuid}
@@ -2300,8 +2550,8 @@ export const ProxiesView: React.FC<ProxiesViewProps> = ({
                           type="password"
                           className="input mono"
                           placeholder={
-                            editingOriginalName && tuicHadSavedPassword
-                              ? tr("留空保持原密码", "Leave blank to keep saved")
+                            canPreserveCredentials && tuicHadSavedPassword
+                              ? keepSecretPlaceholder("密码", "password")
                               : tr("输入 TUIC v5 密码", "Enter TUIC v5 password")
                           }
                           value={tuicPassword}
@@ -2374,8 +2624,8 @@ export const ProxiesView: React.FC<ProxiesViewProps> = ({
                           type="password"
                           className="input mono"
                           placeholder={
-                            editingOriginalName
-                              ? tr("留空保持原密码", "Leave blank to keep saved")
+                            canPreserveCredentials
+                              ? keepSecretPlaceholder("密码", "password")
                               : tr("输入 Trojan 密码", "Enter Trojan password")
                           }
                           value={trojanPassword}
@@ -2415,8 +2665,8 @@ export const ProxiesView: React.FC<ProxiesViewProps> = ({
                           type="password"
                           className="input mono"
                           placeholder={
-                            editingOriginalName
-                              ? tr("留空保持原密码", "Leave blank to keep saved")
+                            canPreserveCredentials
+                              ? keepSecretPlaceholder("密码", "password")
                               : tr("输入 AnyTLS 密码", "Enter AnyTLS password")
                           }
                           value={anytlsPassword}
@@ -2466,8 +2716,8 @@ export const ProxiesView: React.FC<ProxiesViewProps> = ({
                           type="password"
                           className="input"
                           placeholder={
-                            editingOriginalName && authHadSavedPassword
-                              ? tr("留空保持原密码", "Leave blank to keep saved")
+                            canPreserveCredentials && authHadSavedPassword
+                              ? keepSecretPlaceholder("密码", "password")
                               : ""
                           }
                           value={authPassword}
@@ -2859,11 +3109,234 @@ export const ProxiesView: React.FC<ProxiesViewProps> = ({
                     >
                       {busyAction === "save-node"
                         ? tr("保存中...", "Saving...")
-                        : tr("保存节点", "Save Node")}
+                        : isCloning
+                          ? tr("保存副本节点", "Save Duplicate")
+                          : tr("保存节点", "Save Node")}
                     </button>
                   </div>
                 </div>
               </form>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Export Node Modal */}
+      {exportModalNodeName && (
+        <div className="modal-backdrop" onClick={closeExportModal}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+              }}
+            >
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontSize: 16.5, fontWeight: 650 }}>
+                  {tr("导出节点配置", "Export Node")}
+                </div>
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 8,
+                    marginTop: 4,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <span
+                    style={{
+                      fontSize: 12.5,
+                      color: "var(--text-secondary)",
+                      fontWeight: 550,
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                      maxWidth: 360,
+                    }}
+                    title={exportData?.name ?? exportModalNodeName}
+                  >
+                    {exportData?.name ?? exportModalNodeName}
+                  </span>
+                  {(exportData?.protocol || nodeByName[exportModalNodeName]) && (
+                    <span
+                      className={`badge ${protocolBadgeVariant(
+                        exportData?.protocol
+                          ? prettyProtocolLabel(exportData.protocol)
+                          : nodeProtocolBadge(nodeByName[exportModalNodeName]),
+                      )}`}
+                    >
+                      {exportData?.protocol
+                        ? prettyProtocolLabel(exportData.protocol)
+                        : nodeProtocolBadge(nodeByName[exportModalNodeName])}
+                    </span>
+                  )}
+                </div>
+              </div>
+              <button
+                type="button"
+                className="bento-icon-action"
+                onClick={closeExportModal}
+                aria-label={tr("关闭导出弹窗", "Close export dialog")}
+              >
+                <CloseIcon size={15} />
+              </button>
+            </div>
+
+            {exportError && (
+              <div className="banner banner-err">
+                <span>{exportError}</span>
+                {!exportData && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => void openExportModal(exportModalNodeName)}
+                  >
+                    {tr("重试", "Retry")}
+                  </button>
+                )}
+              </div>
+            )}
+
+            {exportLoading ? (
+              <div
+                style={{
+                  padding: "28px 12px",
+                  textAlign: "center",
+                  color: "var(--text-muted)",
+                  fontSize: 13,
+                }}
+              >
+                {tr("正在导出节点配置...", "Exporting node configuration...")}
+              </div>
+            ) : (
+              exportData && (
+                <>
+                  {exportData.redacted ? (
+                    <div className="banner banner-warn" style={{ fontSize: 12 }}>
+                      <span>
+                        🔒{" "}
+                        {exportRedactedFallback
+                          ? tr(
+                              "当前控制器未配置有效 API Secret（HTTP 403），已自动切换为脱敏导出，密钥 / UUID / 密码已隐藏。请在控制器配置 secret 后重试以导出完整可导入配置。",
+                              "Controller does not have a valid API secret configured (HTTP 403), so credentials are redacted in this export. Configure a controller secret to export full importable credentials.",
+                            )
+                          : tr(
+                              "当前导出的配置已脱敏（密钥 / UUID / 密码已隐藏）。",
+                              "Exported configuration is redacted (credentials hidden).",
+                            )}
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="banner banner-warn" style={{ fontSize: 12 }}>
+                      <span>
+                        ⚠{" "}
+                        {tr(
+                          "包含节点密钥 / UUID，请勿泄露",
+                          "Contains credentials — do not share publicly",
+                        )}
+                      </span>
+                    </div>
+                  )}
+
+                  <div className="export-section">
+                    <div className="export-section-head">
+                      <label className="form-label" htmlFor="export-node-uri-textarea">
+                        {tr("分享链接 (Share URI)", "Share URI")}
+                      </label>
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        disabled={!exportData.uri.trim()}
+                        onClick={() =>
+                          void handleCopyExportField("uri", exportData.uri)
+                        }
+                      >
+                        {exportCopiedField === "uri" ? (
+                          <CheckIcon size={13} />
+                        ) : (
+                          <CopyIcon size={13} />
+                        )}
+                        <span>
+                          {exportCopiedField === "uri"
+                            ? tr("已复制", "Copied")
+                            : tr("复制分享链接", "Copy Share URI")}
+                        </span>
+                      </button>
+                    </div>
+                    <textarea
+                      id="export-node-uri-textarea"
+                      className="code-editor"
+                      readOnly
+                      rows={3}
+                      value={exportData.uri}
+                      onFocus={(e) => e.currentTarget.select()}
+                      style={{ wordBreak: "break-all" }}
+                    />
+                  </div>
+
+                  <div className="export-section">
+                    <div className="export-section-head">
+                      <label className="form-label" htmlFor="export-node-yaml-textarea">
+                        {tr("Clash 节点配置 (YAML)", "Clash YAML")}
+                      </label>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={!exportData.yaml.trim()}
+                        onClick={() =>
+                          void handleCopyExportField("yaml", exportData.yaml)
+                        }
+                      >
+                        {exportCopiedField === "yaml" ? (
+                          <CheckIcon size={13} />
+                        ) : (
+                          <CopyIcon size={13} />
+                        )}
+                        <span>
+                          {exportCopiedField === "yaml"
+                            ? tr("已复制", "Copied")
+                            : tr("复制 Clash YAML", "Copy YAML")}
+                        </span>
+                      </button>
+                    </div>
+                    <textarea
+                      id="export-node-yaml-textarea"
+                      className="code-editor"
+                      readOnly
+                      rows={9}
+                      value={exportData.yaml}
+                      onFocus={(e) => e.currentTarget.select()}
+                    />
+                  </div>
+
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 10,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                      {tr(
+                        "可直接导入到 RustClash、v2rayNG、Clash Meta / Mihomo 等客户端",
+                        "Compatible with RustClash, v2rayNG, and Clash Meta / Mihomo",
+                      )}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={closeExportModal}
+                    >
+                      {tr("关闭", "Close")}
+                    </button>
+                  </div>
+                </>
+              )
             )}
           </div>
         </div>

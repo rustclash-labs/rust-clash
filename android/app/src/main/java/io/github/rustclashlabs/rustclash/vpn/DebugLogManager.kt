@@ -972,6 +972,39 @@ object DebugLogManager {
                         )
                     }
                 }
+                for (i in 0 until outArr.length()) {
+                    val o = outArr.optJSONObject(i) ?: continue
+                    val rawName = o.optString("outbound", "").trim()
+                    val exitType = o.optString("exitType", "").trim().uppercase(Locale.ROOT)
+                    if (rawName.isEmpty() ||
+                        rawName.equals("DIRECT", ignoreCase = true) ||
+                        rawName.equals("REJECT", ignoreCase = true) ||
+                        exitType == "DIRECT" ||
+                        exitType == "REJECT"
+                    ) {
+                        continue
+                    }
+                    val conns = o.optInt("connections", 0)
+                    val fails = o.optInt("failures", 0)
+                    val zeroRx = o.optInt("zeroRxCount", 0)
+                    val downBytes = o.optLong("downloadBytes", 0L)
+                    if (conns >= 5 && zeroRx > 0 && downBytes == 0L && (zeroRx.toLong() * 100L) >= (conns.toLong() * 80L)) {
+                        val safeNode = NodeImportSupport.redactSecretsForUi(rawName)
+                        val zeroRxId = "proxy_zero_rx:$sessionBucket:$safeNode:$timeWindowBucket"
+                        if (zeroRxId in dismissedAnomalyIds) {
+                            continue
+                        }
+                        val pct = (zeroRx * 100) / conns
+                        return DebugAnomalyAlertUi(
+                            id = zeroRxId,
+                            detectedAtMs = capturedAtMs,
+                            severity = "warning",
+                            code = "PROXY_ZERO_RX_BLACKHOLE",
+                            headlineZh = "代理节点疑似断流黑洞（无下行数据）",
+                            detailZh = "节点 $safeNode TCP 已连通（fail=$fails）但下行流量为 0 B，zeroRx 达 $zeroRx/$conns 次 ($pct%)；常见于加密参数、UUID、密码或协议不匹配，请核对节点配置或导出日志排查。",
+                        )
+                    }
+                }
             }
             for (i in 0 until outArr.length()) {
                 val o = outArr.optJSONObject(i) ?: continue

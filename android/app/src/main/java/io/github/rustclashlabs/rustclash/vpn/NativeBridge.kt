@@ -137,6 +137,26 @@ object NativeBridge {
         autoSelect: Boolean,
     ): String
 
+    external fun nativeCloneNodePersisted(
+        stateDir: String,
+        sourceName: String,
+        newName: String,
+        autoSelect: Boolean,
+    ): String
+
+    external fun nativeUpsertNodeFromCloneJson(
+        stateDir: String,
+        cloneFrom: String,
+        nodeJson: String,
+        autoSelect: Boolean,
+    ): String
+
+    external fun nativeExportNodeJson(
+        stateDir: String,
+        nodeName: String,
+        includeSensitive: Boolean,
+    ): String
+
     external fun nativeDeleteNodePersisted(
         stateDir: String,
         nodeName: String,

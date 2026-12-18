@@ -2332,4 +2332,202 @@ class DebugLogManagerTest {
             fakeProcFdDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun evaluateSliceAnomaliesDetectsProxyZeroRxBlackholeAndRespectsGuards() {
+        val sessStart = 1_765_000_000_000L
+        val nowMs = sessStart + 600_000L
+
+        // 1. Real-world Slice 11 blackhole: TCP connected (fail=0), 131/132 zeroRx, downloadBytes=0 -> fires WARNING
+        val blackholeJson = """
+            {
+              "ok": true,
+              "vpnRunning": true,
+              "rssBytes": 52428800,
+              "outboundStats": [
+                {
+                  "outbound": "DIRECT",
+                  "protocol": "DIRECT",
+                  "exitType": "DIRECT",
+                  "connections": 40,
+                  "failures": 0,
+                  "zeroRxCount": 0,
+                  "uploadBytes": 40960,
+                  "downloadBytes": 2097152
+                },
+                {
+                  "outbound": "hs-gz-sg-lg",
+                  "protocol": "VLESS",
+                  "exitType": "PROXY",
+                  "connections": 132,
+                  "failures": 0,
+                  "zeroRxCount": 131,
+                  "uploadBytes": 112435,
+                  "downloadBytes": 0
+                }
+              ]
+            }
+        """.trimIndent()
+        val blackholeAlert = DebugLogManager.evaluateSliceAnomalies(
+            trigger = "periodic",
+            capturedAtMs = nowMs,
+            sessionStartMs = sessStart,
+            systemMeta = null,
+            nativeSnapshotRawJson = blackholeJson,
+            crashBreadcrumb = null,
+        )
+        assertNotNull(blackholeAlert)
+        assertEquals("warning", blackholeAlert!!.severity)
+        assertEquals("PROXY_ZERO_RX_BLACKHOLE", blackholeAlert.code)
+        assertTrue(blackholeAlert.detailZh.contains("hs-gz-sg-lg"))
+        assertTrue(blackholeAlert.detailZh.contains("fail=0"))
+        assertTrue(blackholeAlert.detailZh.contains("0 B"))
+        assertTrue(blackholeAlert.detailZh.contains("131/132"))
+
+        // 2. Dismissed anomaly ID is respected
+        val dismissed = DebugLogManager.evaluateSliceAnomalies(
+            trigger = "periodic",
+            capturedAtMs = nowMs,
+            sessionStartMs = sessStart,
+            systemMeta = null,
+            nativeSnapshotRawJson = blackholeJson,
+            crashBreadcrumb = null,
+            dismissedAnomalyIds = setOf(blackholeAlert.id),
+        )
+        assertNull(dismissed)
+
+        // 3. Does NOT fire when downloadBytes > 0 (proxy actually returned data)
+        val hasDownlinkJson = blackholeJson.replace("\"downloadBytes\": 0", "\"downloadBytes\": 512")
+        assertNull(
+            DebugLogManager.evaluateSliceAnomalies(
+                trigger = "periodic",
+                capturedAtMs = nowMs,
+                sessionStartMs = sessStart,
+                systemMeta = null,
+                nativeSnapshotRawJson = hasDownlinkJson,
+                crashBreadcrumb = null,
+            ),
+        )
+
+        // 4. Does NOT fire when connections < 5 (too few samples)
+        val tooFewJson = """
+            {
+              "ok": true,
+              "vpnRunning": true,
+              "rssBytes": 52428800,
+              "outboundStats": [
+                {
+                  "outbound": "hs-gz-sg-lg",
+                  "protocol": "VLESS",
+                  "exitType": "PROXY",
+                  "connections": 4,
+                  "failures": 0,
+                  "zeroRxCount": 4,
+                  "uploadBytes": 2048,
+                  "downloadBytes": 0
+                }
+              ]
+            }
+        """.trimIndent()
+        assertNull(
+            DebugLogManager.evaluateSliceAnomalies(
+                trigger = "periodic",
+                capturedAtMs = nowMs,
+                sessionStartMs = sessStart,
+                systemMeta = null,
+                nativeSnapshotRawJson = tooFewJson,
+                crashBreadcrumb = null,
+            ),
+        )
+
+        // 5. Does NOT fire when zeroRx ratio < 80% (e.g. 3/5 = 60%)
+        val lowRatioJson = tooFewJson
+            .replace("\"connections\": 4", "\"connections\": 5")
+            .replace("\"zeroRxCount\": 4", "\"zeroRxCount\": 3")
+        assertNull(
+            DebugLogManager.evaluateSliceAnomalies(
+                trigger = "periodic",
+                capturedAtMs = nowMs,
+                sessionStartMs = sessStart,
+                systemMeta = null,
+                nativeSnapshotRawJson = lowRatioJson,
+                crashBreadcrumb = null,
+            ),
+        )
+
+        // 6. Does NOT fire for DIRECT outbound
+        val directZeroRxJson = """
+            {
+              "ok": true,
+              "vpnRunning": true,
+              "rssBytes": 52428800,
+              "outboundStats": [
+                {
+                  "outbound": "DIRECT",
+                  "protocol": "DIRECT",
+                  "exitType": "DIRECT",
+                  "connections": 12,
+                  "failures": 0,
+                  "zeroRxCount": 12,
+                  "uploadBytes": 4096,
+                  "downloadBytes": 0
+                }
+              ]
+            }
+        """.trimIndent()
+        assertNull(
+            DebugLogManager.evaluateSliceAnomalies(
+                trigger = "periodic",
+                capturedAtMs = nowMs,
+                sessionStartMs = sessStart,
+                systemMeta = null,
+                nativeSnapshotRawJson = directZeroRxJson,
+                crashBreadcrumb = null,
+            ),
+        )
+
+        // 7. Suppressed during systemic lock-screen OS UID firewall freeze (both DIRECT systemic fail + prolonged screenOff)
+        val systemicFreezeJson = """
+            {
+              "ok": true,
+              "vpnRunning": true,
+              "rssBytes": 52428800,
+              "outboundStats": [
+                {
+                  "outbound": "DIRECT",
+                  "protocol": "DIRECT",
+                  "exitType": "DIRECT",
+                  "connections": 50,
+                  "failures": 25,
+                  "zeroRxCount": 0,
+                  "uploadBytes": 0,
+                  "downloadBytes": 0
+                },
+                {
+                  "outbound": "hs-gz-sg-lg",
+                  "protocol": "VLESS",
+                  "exitType": "PROXY",
+                  "connections": 10,
+                  "failures": 0,
+                  "zeroRxCount": 10,
+                  "uploadBytes": 5120,
+                  "downloadBytes": 0
+                }
+              ]
+            }
+        """.trimIndent()
+        assertNull(
+            "Systemic lock-screen freeze must suppress PROXY_ZERO_RX_BLACKHOLE",
+            DebugLogManager.evaluateSliceAnomalies(
+                trigger = "screen-on",
+                capturedAtMs = nowMs,
+                sessionStartMs = sessStart,
+                systemMeta = null,
+                nativeSnapshotRawJson = systemicFreezeJson,
+                crashBreadcrumb = null,
+                screenOnMs = 120_000L,
+                screenOffMs = 3_600_000L,
+            ),
+        )
+    }
 }
