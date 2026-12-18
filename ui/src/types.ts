@@ -424,6 +424,14 @@ export interface ActiveNodesResponse {
   "effective-outbound": EffectiveOutboundSummary;
 }
 
+export interface ExportedNodePayload {
+  name: string;
+  protocol: string;
+  uri: string;
+  yaml: string;
+  redacted: boolean;
+}
+
 export type RoutingPresetChoice = "smart-cn" | "global" | "direct" | "custom";
 
 export interface RoutingPresetSnapshot {

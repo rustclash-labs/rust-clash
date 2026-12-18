@@ -17,6 +17,7 @@ import type {
   DnsRecordQueryType,
   EndpointMatrixReport,
   ExitIpInfo,
+  ExportedNodePayload,
   FakeIpPoolResponse,
   GeoDataStatus,
   ImportNodesResponse,
@@ -47,6 +48,7 @@ import {
 } from "./utils/controllerSecret.mjs";
 
 export { resolveEffectiveSecret };
+export type { ExportedNodePayload };
 
 export interface ControllerSettings {
   baseUrl: string;
@@ -353,6 +355,45 @@ export async function readClipboardText(): Promise<string | null> {
     }
   }
   return null;
+}
+
+export async function writeClipboardText(text: string): Promise<void> {
+  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return;
+    } catch {
+      // Fall through to legacy textarea copy fallback
+    }
+  }
+  if (typeof document !== "undefined" && document.body) {
+    const activeEl =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    const textarea = document.createElement("textarea");
+    textarea.value = text;
+    textarea.setAttribute("readonly", "");
+    textarea.style.position = "fixed";
+    textarea.style.top = "-9999px";
+    textarea.style.left = "-9999px";
+    textarea.style.opacity = "0";
+    document.body.appendChild(textarea);
+    try {
+      textarea.focus({ preventScroll: true });
+      textarea.select();
+      textarea.setSelectionRange(0, text.length);
+      const copied = document.execCommand("copy");
+      if (!copied) {
+        throw new Error("Clipboard copy was rejected by the browser");
+      }
+      return;
+    } finally {
+      document.body.removeChild(textarea);
+      activeEl?.focus({ preventScroll: true });
+    }
+  }
+  throw new Error("Clipboard API is unavailable in this environment");
 }
 
 async function resolveRuntimeBaseUrl(configuredBase: string): Promise<string> {
@@ -682,6 +723,7 @@ export async function upsertActiveNode(
   node: ProxyNodeConfigPayload,
   originalName?: string | null,
   autoSelect = true,
+  cloneFrom?: string | null,
 ): Promise<ActiveNodesResponse> {
   if (originalName) {
     return apiFetch<ActiveNodesResponse>(
@@ -692,10 +734,51 @@ export async function upsertActiveNode(
       },
     );
   }
+  const body: {
+    node: ProxyNodeConfigPayload;
+    auto_select: boolean;
+    clone_from?: string;
+  } = {
+    node,
+    auto_select: autoSelect,
+  };
+  if (cloneFrom && cloneFrom.length > 0) {
+    body.clone_from = cloneFrom;
+  }
   return apiFetch<ActiveNodesResponse>("/profiles/active/nodes", {
     method: "POST",
-    body: JSON.stringify({ node, auto_select: autoSelect }),
+    body: JSON.stringify(body),
   });
+}
+
+export async function cloneActiveNode(
+  sourceName: string,
+  newName?: string,
+  autoSelect?: boolean,
+): Promise<ActiveNodesResponse> {
+  const body: { new_name?: string; auto_select?: boolean } = {};
+  if (newName !== undefined && newName.trim().length > 0) {
+    body.new_name = newName.trim();
+  }
+  if (autoSelect !== undefined) {
+    body.auto_select = autoSelect;
+  }
+  return apiFetch<ActiveNodesResponse>(
+    `/profiles/active/nodes/${encodeURIComponent(sourceName)}/clone`,
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+export async function exportActiveNode(
+  nodeName: string,
+  includeSensitive = false,
+): Promise<ExportedNodePayload> {
+  return apiFetch<ExportedNodePayload>(
+    `/profiles/active/nodes/${encodeURIComponent(nodeName)}/export?include_sensitive=${includeSensitive ? "true" : "false"}`,
+  );
 }
 
 export async function runDiagnosticsWaterfall(
@@ -846,9 +929,14 @@ export const clashApi = {
   importProfile,
   importActiveNodes,
   upsertActiveNode,
+  cloneActiveNode,
+  exportActiveNode,
   getActiveNodes: () => apiFetch<ActiveNodesResponse>("/profiles/active/nodes"),
-  createActiveNode: (node: ProxyNodeConfigPayload, autoSelect = true) =>
-    upsertActiveNode(node, null, autoSelect),
+  createActiveNode: (
+    node: ProxyNodeConfigPayload,
+    autoSelect = true,
+    cloneFrom?: string | null,
+  ) => upsertActiveNode(node, null, autoSelect, cloneFrom),
   updateActiveNode: (
     originalName: string,
     node: ProxyNodeConfigPayload,

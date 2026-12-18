@@ -4,6 +4,7 @@ use base64::{
     Engine,
     engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD},
 };
+use serde::Serialize;
 use url::Url;
 
 use crate::{
@@ -2910,6 +2911,60 @@ fn format_uri_host_port(server: &str, port: u16) -> String {
     }
 }
 
+fn format_ws_export_path(clean_path: &str, max_ed: usize) -> String {
+    if max_ed == 0 {
+        return clean_path.to_string();
+    }
+    if clean_path.contains('?') {
+        format!("{clean_path}&ed={max_ed}")
+    } else {
+        format!("{clean_path}?ed={max_ed}")
+    }
+}
+
+fn split_inline_ws_ed(raw_path: &str) -> (String, Option<usize>) {
+    let Some((base, query)) = raw_path.split_once('?') else {
+        return (raw_path.to_string(), None);
+    };
+    let mut extracted_ed: Option<usize> = None;
+    let mut kept_pairs = Vec::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = pair.split_once('=')
+            && k.eq_ignore_ascii_case("ed")
+            && let Ok(n) = v.trim().parse::<usize>()
+        {
+            extracted_ed = Some(n);
+            continue;
+        }
+        kept_pairs.push(pair);
+    }
+    if extracted_ed.is_none() {
+        return (raw_path.to_string(), None);
+    }
+    let clean_path = if kept_pairs.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}?{}", kept_pairs.join("&"))
+    };
+    (clean_path, extracted_ed)
+}
+
+#[derive(Serialize)]
+struct SingleProxyYamlDoc<'a> {
+    proxies: [&'a ProxyNodeConfig; 1],
+}
+
+/// Serialize a single concrete proxy node into a clean, re-importable Clash / Mihomo YAML
+/// document (`proxies:\n  - ...`) that round-trips through `ClashConfig::from_yaml_str` and
+/// RustClash's unified importer without dropping Clash-only options.
+pub fn export_proxy_yaml(node: &ProxyNodeConfig) -> Result<String> {
+    serde_saphyr::to_string(&SingleProxyYamlDoc { proxies: [node] })
+        .map_err(|e| ProxyError::Config(format!("failed to serialize proxy YAML: {e}")))
+}
+
 pub fn export_proxy_uri(node: &ProxyNodeConfig) -> String {
     match node {
         ProxyNodeConfig::Ss {
@@ -2918,12 +2973,13 @@ pub fn export_proxy_uri(node: &ProxyNodeConfig) -> String {
             port,
             cipher,
             password,
-            ..
+            udp,
         } => {
             let userinfo = URL_SAFE_NO_PAD.encode(format!("{cipher}:{password}"));
             let host_port = format_uri_host_port(server, *port);
+            let query = if *udp { "" } else { "?udp=0" };
             format!(
-                "ss://{userinfo}@{host_port}#{}",
+                "ss://{userinfo}@{host_port}{query}#{}",
                 percent_encode_fragment(name)
             )
         }
@@ -2952,9 +3008,15 @@ pub fn export_proxy_uri(node: &ProxyNodeConfig) -> String {
             };
             let ws = node.effective_ws_opts();
             let net_type = if ws.is_some() { "ws" } else { "tcp" };
+            let enc_trimmed = encryption.trim();
+            let enc_value = if enc_trimmed.is_empty() {
+                "none"
+            } else {
+                enc_trimmed
+            };
             let mut params = vec![
                 format!("type={net_type}"),
-                format!("encryption={encryption}"),
+                format!("encryption={}", percent_encode_component(enc_value)),
                 format!("security={security}"),
             ];
             if let Some(f) = flow.as_deref().map(str::trim)
@@ -2963,9 +3025,12 @@ pub fn export_proxy_uri(node: &ProxyNodeConfig) -> String {
             {
                 params.push(format!("flow={}", percent_encode_component(f)));
             }
-            if let Some(fp) = client_fingerprint.as_deref().map(str::trim)
-                && !fp.is_empty()
-            {
+            let effective_fp = client_fingerprint
+                .as_deref()
+                .map(str::trim)
+                .filter(|fp| !fp.is_empty())
+                .or_else(|| reality_opts.as_ref().map(|_| "chrome"));
+            if let Some(fp) = effective_fp {
                 params.push(format!("fp={}", percent_encode_component(fp)));
             }
             if let Some(ropts) = reality_opts {
@@ -2982,21 +3047,23 @@ pub fn export_proxy_uri(node: &ProxyNodeConfig) -> String {
             }
             if let Some(ws_cfg) = ws {
                 let (clean_path, max_ed, hdr_name) = ws_cfg.normalized_parts();
-                params.push(format!("path={}", percent_encode_component(&clean_path)));
+                let exported_path = format_ws_export_path(&clean_path, max_ed);
+                params.push(format!("path={}", percent_encode_component(&exported_path)));
                 if let Some(h) = ws_cfg.host_header() {
                     params.push(format!("host={}", percent_encode_component(h)));
                 }
-                if max_ed > 0 {
-                    params.push(format!("ed={max_ed}"));
-                    if !hdr_name.eq_ignore_ascii_case("Sec-WebSocket-Protocol") {
-                        params.push(format!(
-                            "earlyDataHeaderName={}",
-                            percent_encode_component(&hdr_name)
-                        ));
-                    }
+                if max_ed > 0 && !hdr_name.eq_ignore_ascii_case("Sec-WebSocket-Protocol") {
+                    params.push(format!(
+                        "earlyDataHeaderName={}",
+                        percent_encode_component(&hdr_name)
+                    ));
                 }
             }
-            if let Some(sni) = servername {
+            if let Some(sni) = servername
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 params.push(format!("sni={}", percent_encode_component(sni)));
             }
             if !alpn.is_empty() {
@@ -3036,15 +3103,7 @@ pub fn export_proxy_uri(node: &ProxyNodeConfig) -> String {
             let ws = node.effective_ws_opts();
             let (net_str, ws_host, ws_path) = if let Some(ws_cfg) = ws {
                 let (clean_path, max_ed, _) = ws_cfg.normalized_parts();
-                let exported_path = if max_ed > 0 && !ws_cfg.path.contains("ed=") {
-                    if clean_path.contains('?') {
-                        format!("{clean_path}&ed={max_ed}")
-                    } else {
-                        format!("{clean_path}?ed={max_ed}")
-                    }
-                } else {
-                    ws_cfg.path.clone()
-                };
+                let exported_path = format_ws_export_path(&clean_path, max_ed);
                 (
                     "ws",
                     ws_cfg.host_header().unwrap_or("").to_string(),
@@ -3053,6 +3112,11 @@ pub fn export_proxy_uri(node: &ProxyNodeConfig) -> String {
             } else {
                 ("tcp", String::new(), String::new())
             };
+            let clean_sni = servername
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_string();
             let mut obj = serde_json::Map::new();
             obj.insert("v".into(), serde_json::Value::String("2".into()));
             obj.insert("ps".into(), serde_json::Value::String(name.clone()));
@@ -3072,10 +3136,7 @@ pub fn export_proxy_uri(node: &ProxyNodeConfig) -> String {
                 "tls".into(),
                 serde_json::Value::String(if *tls { "tls" } else { "" }.into()),
             );
-            obj.insert(
-                "sni".into(),
-                serde_json::Value::String(servername.clone().unwrap_or_default()),
-            );
+            obj.insert("sni".into(), serde_json::Value::String(clean_sni));
             obj.insert("alpn".into(), serde_json::Value::String(alpn.join(",")));
             if *skip_cert_verify {
                 obj.insert("allowInsecure".into(), serde_json::Value::Number(1.into()));
@@ -3106,7 +3167,7 @@ pub fn export_proxy_uri(node: &ProxyNodeConfig) -> String {
             udp,
         } => {
             let mut params = Vec::new();
-            if let Some(s) = sni.as_deref().filter(|s| !s.is_empty()) {
+            if let Some(s) = sni.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 params.push(format!("sni={}", percent_encode_component(s)));
             }
             if let Some(ps) = ports.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -3169,7 +3230,7 @@ pub fn export_proxy_uri(node: &ProxyNodeConfig) -> String {
             udp,
         } => {
             let mut params = Vec::new();
-            if let Some(s) = sni.as_deref().filter(|s| !s.is_empty()) {
+            if let Some(s) = sni.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 params.push(format!("sni={}", percent_encode_component(s)));
             }
             if let Some(cc) = congestion_controller
@@ -3234,7 +3295,7 @@ pub fn export_proxy_uri(node: &ProxyNodeConfig) -> String {
             ..
         } => {
             let mut params = Vec::new();
-            if let Some(sni) = sni {
+            if let Some(sni) = sni.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 params.push(format!("sni={}", percent_encode_component(sni)));
             }
             if !alpn.is_empty() {
@@ -3274,10 +3335,12 @@ pub fn export_proxy_uri(node: &ProxyNodeConfig) -> String {
             ..
         } => {
             let mut params = Vec::new();
-            if !*tls {
-                params.push("security=none".to_string());
-            }
-            if let Some(sni_val) = sni {
+            params.push(if *tls {
+                "security=tls".to_string()
+            } else {
+                "security=none".to_string()
+            });
+            if let Some(sni_val) = sni.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 params.push(format!("sni={}", percent_encode_component(sni_val)));
             }
             if !alpn.is_empty() {
@@ -3294,19 +3357,17 @@ pub fn export_proxy_uri(node: &ProxyNodeConfig) -> String {
             }
             if let Some(ws_cfg) = node.effective_ws_opts() {
                 let (clean_path, max_ed, hdr_name) = ws_cfg.normalized_parts();
+                let exported_path = format_ws_export_path(&clean_path, max_ed);
                 params.push("type=ws".to_string());
-                params.push(format!("path={}", percent_encode_component(&clean_path)));
+                params.push(format!("path={}", percent_encode_component(&exported_path)));
                 if let Some(h) = ws_cfg.host_header() {
                     params.push(format!("host={}", percent_encode_component(h)));
                 }
-                if max_ed > 0 {
-                    params.push(format!("ed={max_ed}"));
-                    if !hdr_name.eq_ignore_ascii_case("Sec-WebSocket-Protocol") {
-                        params.push(format!(
-                            "earlyDataHeaderName={}",
-                            percent_encode_component(&hdr_name)
-                        ));
-                    }
+                if max_ed > 0 && !hdr_name.eq_ignore_ascii_case("Sec-WebSocket-Protocol") {
+                    params.push(format!(
+                        "earlyDataHeaderName={}",
+                        percent_encode_component(&hdr_name)
+                    ));
                 }
             }
             let query = if params.is_empty() {
@@ -3342,7 +3403,7 @@ pub fn export_proxy_uri(node: &ProxyNodeConfig) -> String {
                 None => String::new(),
             };
             let mut params = Vec::new();
-            if let Some(s) = sni {
+            if let Some(s) = sni.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 params.push(format!("sni={}", percent_encode_component(s)));
             }
             if *skip_cert_verify {
@@ -3383,7 +3444,7 @@ pub fn export_proxy_uri(node: &ProxyNodeConfig) -> String {
                 None => String::new(),
             };
             let mut params = Vec::new();
-            if let Some(s) = sni {
+            if let Some(s) = sni.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 params.push(format!("sni={}", percent_encode_component(s)));
             }
             if *skip_cert_verify {
@@ -3888,12 +3949,14 @@ fn parse_vless_uri(raw: &str) -> Result<ProxyNodeConfig> {
         if let Some(h) = ws_host {
             headers.insert("Host".to_string(), h);
         }
+        let raw_ws_path = ws_path.unwrap_or_else(|| "/".to_string());
+        let (clean_ws_path, inline_ed) = split_inline_ws_ed(&raw_ws_path);
         (
             Some("ws".to_string()),
             Some(WsTransportConfig {
-                path: ws_path.unwrap_or_else(|| "/".to_string()),
+                path: clean_ws_path,
                 headers,
-                max_early_data: ws_max_ed,
+                max_early_data: ws_max_ed.or(inline_ed),
                 early_data_header_name: ws_ed_hdr,
             }),
         )
@@ -4826,12 +4889,14 @@ fn parse_trojan_uri(raw: &str) -> Result<ProxyNodeConfig> {
         if let Some(h) = ws_host {
             headers.insert("Host".to_string(), h);
         }
+        let raw_ws_path = ws_path.unwrap_or_else(|| "/".to_string());
+        let (clean_ws_path, inline_ed) = split_inline_ws_ed(&raw_ws_path);
         (
             Some("ws".to_string()),
             Some(WsTransportConfig {
-                path: ws_path.unwrap_or_else(|| "/".to_string()),
+                path: clean_ws_path,
                 headers,
-                max_early_data: ws_max_ed,
+                max_early_data: ws_max_ed.or(inline_ed),
                 early_data_header_name: ws_ed_hdr,
             }),
         )
@@ -7080,6 +7145,257 @@ socks5://127.0.0.1:1080#Local-Socks\n";
             assert_eq!(r1, expected, "unexpected output for {input:?}");
             assert_eq!(r2, r1, "f(f(x)) != f(x) for {input:?}");
             assert_eq!(r3, r1, "f(f(f(x))) != f(x) for {input:?}");
+        }
+    }
+
+    #[test]
+    fn export_proxy_uri_v2rayng_compat_and_export_proxy_yaml_roundtrip() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+        // 1. VLESS+PQ Encryption export keeps Base64URL clean, encodes '+'/'/'/'=', and round-trips.
+        let pq = generate_vless_encryption_pair(XorMode::Native, true, true).unwrap();
+        let vless_pq = ProxyNodeConfig::Vless {
+            name: "po0-sh-nube-sg-lg".into(),
+            server: "entry-a.example.com".into(),
+            port: 443,
+            uuid: uuid::Uuid::parse_str("12345678-1234-4321-abcd-998877665544").unwrap(),
+            encryption: pq.encryption.clone(),
+            tls: false,
+            servername: Some("   ".into()),
+            skip_cert_verify: false,
+            alpn: vec![],
+            flow: None,
+            reality_opts: None,
+            client_fingerprint: None,
+            network: None,
+            ws_opts: None,
+            udp: true,
+        };
+        let pq_uri = export_proxy_uri(&vless_pq);
+        assert!(
+            pq_uri.contains(&format!("encryption={}", pq.encryption)),
+            "Base64URL PQ encryption must remain unescaped in query: {pq_uri}"
+        );
+        assert!(
+            !pq_uri.contains("sni="),
+            "whitespace-only servername must not emit dangling sni=: {pq_uri}"
+        );
+        let reparsed_pq = parse_proxy_uri(&pq_uri).unwrap();
+        match &reparsed_pq {
+            ProxyNodeConfig::Vless {
+                encryption,
+                servername,
+                ..
+            } => {
+                assert_eq!(encryption, &pq.encryption);
+                assert_eq!(*servername, None);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        // Standard Base64 characters (+, /, =) inside encryption must be percent-encoded safely.
+        let vless_std_b64_enc = ProxyNodeConfig::Vless {
+            name: "PQ-StdB64".into(),
+            server: "edge.example.com".into(),
+            port: 443,
+            uuid: uuid::Uuid::parse_str("12345678-1234-4321-abcd-998877665544").unwrap(),
+            encryption: "mlkem768x25519plus.native.0rtt.abc+def/ghi=".into(),
+            tls: false,
+            servername: None,
+            skip_cert_verify: false,
+            alpn: vec![],
+            flow: None,
+            reality_opts: None,
+            client_fingerprint: None,
+            network: None,
+            ws_opts: None,
+            udp: true,
+        };
+        let encoded_uri = export_proxy_uri(&vless_std_b64_enc);
+        assert!(
+            encoded_uri.contains("encryption=mlkem768x25519plus.native.0rtt.abc%2Bdef%2Fghi%3D"),
+            "non-unreserved chars in encryption must be percent-encoded: {encoded_uri}"
+        );
+
+        // 2. VLESS+WS & Trojan+WS embed ?ed=2048 inside `path` (v2rayNG/Xray standard), NOT top-level `&ed=`.
+        let vless_ws = ProxyNodeConfig::Vless {
+            name: "VLESS-WS-ED".into(),
+            server: "cdn.example.com".into(),
+            port: 443,
+            uuid: uuid::Uuid::parse_str("12345678-1234-4321-abcd-998877665544").unwrap(),
+            encryption: "none".into(),
+            tls: true,
+            servername: Some("cdn.example.com".into()),
+            skip_cert_verify: false,
+            alpn: vec![],
+            flow: None,
+            reality_opts: None,
+            client_fingerprint: None,
+            network: Some("ws".into()),
+            ws_opts: Some(WsTransportConfig {
+                path: "/ws?token=abc".into(),
+                headers: HashMap::from([("Host".into(), "cdn.example.com".into())]),
+                max_early_data: Some(2048),
+                early_data_header_name: None,
+            }),
+            udp: true,
+        };
+        let vless_ws_uri = export_proxy_uri(&vless_ws);
+        assert!(
+            vless_ws_uri.contains("path=%2Fws%3Ftoken%3Dabc%26ed%3D2048"),
+            "VLESS WS must embed &ed=2048 inside path when query already exists: {vless_ws_uri}"
+        );
+        assert!(
+            !vless_ws_uri.contains("&ed="),
+            "VLESS WS must not emit top-level &ed= query param: {vless_ws_uri}"
+        );
+        let reparsed_vless_ws = parse_proxy_uri(&vless_ws_uri).unwrap();
+        assert_eq!(
+            reparsed_vless_ws.effective_ws_opts().unwrap().path,
+            "/ws?token=abc"
+        );
+        assert_eq!(
+            reparsed_vless_ws
+                .effective_ws_opts()
+                .unwrap()
+                .max_early_data,
+            Some(2048)
+        );
+
+        let trojan_ws = ProxyNodeConfig::Trojan {
+            name: "Trojan-WS-ED".into(),
+            server: "tj.example.com".into(),
+            port: 443,
+            password: "tj-secret".into(),
+            tls: true,
+            sni: Some("  ".into()),
+            skip_cert_verify: false,
+            alpn: vec![],
+            network: Some("ws".into()),
+            ws_opts: Some(WsTransportConfig {
+                path: "/tj?ed=2048".into(),
+                headers: HashMap::new(),
+                max_early_data: Some(2048),
+                early_data_header_name: None,
+            }),
+            udp: true,
+        };
+        let tj_uri = export_proxy_uri(&trojan_ws);
+        assert!(
+            tj_uri.contains("security=tls"),
+            "Trojan TLS export must include security=tls: {tj_uri}"
+        );
+        assert!(
+            !tj_uri.contains("sni="),
+            "Trojan blank sni must not emit sni=: {tj_uri}"
+        );
+        assert!(
+            tj_uri.contains("path=%2Ftj%3Fed%3D2048") && !tj_uri.contains("&ed="),
+            "Trojan WS must embed ?ed=2048 once inside path: {tj_uri}"
+        );
+        let reparsed_tj = parse_proxy_uri(&tj_uri).unwrap();
+        assert_eq!(
+            reparsed_tj.effective_ws_opts().unwrap().max_early_data,
+            Some(2048)
+        );
+
+        // 3. VLESS REALITY without client_fingerprint defaults to fp=chrome.
+        let reality_no_fp = ProxyNodeConfig::Vless {
+            name: "Reality-Default-FP".into(),
+            server: "reality.example.com".into(),
+            port: 443,
+            uuid: uuid::Uuid::parse_str("12345678-1234-4321-abcd-998877665544").unwrap(),
+            encryption: "none".into(),
+            tls: true,
+            servername: Some("www.microsoft.com".into()),
+            skip_cert_verify: false,
+            alpn: vec![],
+            flow: Some("xtls-rprx-vision".into()),
+            reality_opts: Some(RealityOptsConfig {
+                public_key: URL_SAFE_NO_PAD.encode([0x77u8; 32]),
+                short_id: Some("aabbccdd".into()),
+                spider_x: Some("/".into()),
+            }),
+            client_fingerprint: None,
+            network: None,
+            ws_opts: None,
+            udp: true,
+        };
+        let reality_uri = export_proxy_uri(&reality_no_fp);
+        assert!(
+            reality_uri.contains("fp=chrome"),
+            "REALITY export without fp must fall back to fp=chrome: {reality_uri}"
+        );
+        let reparsed_reality = parse_proxy_uri(&reality_uri).unwrap();
+        match reparsed_reality {
+            ProxyNodeConfig::Vless {
+                client_fingerprint, ..
+            } => assert_eq!(client_fingerprint.as_deref(), Some("chrome")),
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        // 4. Shadowsocks udp=false emits ?udp=0 and round-trips.
+        let ss_no_udp = ProxyNodeConfig::Ss {
+            name: "SS-NoUDP".into(),
+            server: "ss.example.com".into(),
+            port: 8388,
+            cipher: "aes-256-gcm".into(),
+            password: "my-ss-password".into(),
+            udp: false,
+        };
+        let ss_uri = export_proxy_uri(&ss_no_udp);
+        assert!(
+            ss_uri.contains("?udp=0#"),
+            "Shadowsocks udp=false must emit ?udp=0: {ss_uri}"
+        );
+        match parse_proxy_uri(&ss_uri).unwrap() {
+            ProxyNodeConfig::Ss { udp, .. } => assert!(!udp),
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        // 5. export_proxy_yaml produces clean single-node Clash YAML preserving Clash-only options.
+        let anytls_custom = ProxyNodeConfig::Anytls {
+            name: "AnyTLS-Lossless".into(),
+            server: "any.example.com".into(),
+            port: 8443,
+            password: "anytls-secret-pass".into(),
+            sni: Some("any.example.com".into()),
+            skip_cert_verify: false,
+            alpn: vec!["h2".into()],
+            idle_session_check_interval: 45,
+            idle_session_timeout: 120,
+            min_idle_session: 3,
+            udp: true,
+        };
+        let yaml_pq = export_proxy_yaml(&vless_pq).expect("export VLESS PQ YAML");
+        assert!(
+            yaml_pq.starts_with("proxies:"),
+            "YAML must start with proxies: {yaml_pq}"
+        );
+        let parsed_pq_cfg = crate::config::ClashConfig::from_yaml_str(&yaml_pq)
+            .expect("re-parse exported VLESS PQ YAML");
+        assert_eq!(parsed_pq_cfg.proxies.len(), 1);
+        assert_eq!(parsed_pq_cfg.proxies[0].name(), "po0-sh-nube-sg-lg");
+        assert_eq!(
+            parsed_pq_cfg.proxies[0].protocol_label(),
+            "VLESS+Encryption"
+        );
+
+        let yaml_anytls = export_proxy_yaml(&anytls_custom).expect("export AnyTLS YAML");
+        let parsed_anytls_cfg = crate::config::ClashConfig::from_yaml_str(&yaml_anytls)
+            .expect("re-parse exported AnyTLS YAML");
+        match &parsed_anytls_cfg.proxies[0] {
+            ProxyNodeConfig::Anytls {
+                idle_session_check_interval,
+                idle_session_timeout,
+                min_idle_session,
+                ..
+            } => {
+                assert_eq!(*idle_session_check_interval, 45);
+                assert_eq!(*idle_session_timeout, 120);
+                assert_eq!(*min_idle_session, 3);
+            }
+            other => panic!("unexpected variant: {other:?}"),
         }
     }
 }

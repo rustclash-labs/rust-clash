@@ -106,6 +106,7 @@ data class ProxyNodeItem(
     val realityEnabled: Boolean = false,
     val realityPublicKey: String = "",
     val realityShortId: String = "",
+    val realitySpiderX: String = "",
     val clientFingerprint: String = "",
     val alterId: Int = 0,
     val ports: String = "",
@@ -160,6 +161,14 @@ data class ProxyNodeItem(
             else -> type.uppercase(Locale.ROOT)
         }
 }
+
+data class ExportedNodeUi(
+    val name: String,
+    val protocol: String,
+    val uri: String,
+    val yaml: String,
+    val redacted: Boolean,
+)
 
 data class ProxyGroupItem(
     val name: String,
@@ -763,13 +772,31 @@ object UiJsonParsers {
                 ?: n.optString("sni").takeIf { it.isNotBlank() && it != "null" }
                 ?: ""
             val defaultTls = nodeType.lowercase(Locale.ROOT) in setOf("vless", "anytls", "trojan", "hysteria2", "tuic")
-            val wsOpts = n.optJSONObject("ws-opts")
+            val wsOpts = n.optJSONObject("ws-opts") ?: n.optJSONObject("ws_opts")
             val wsHost = wsOpts?.optJSONObject("headers")?.let { hdrs ->
                 hdrs.optString("Host").takeIf { it.isNotBlank() }
                     ?: hdrs.optString("host").takeIf { it.isNotBlank() }
             } ?: ""
-            val realityOpts = n.optJSONObject("reality-opts")
+            val realityOpts = n.optJSONObject("reality-opts") ?: n.optJSONObject("reality_opts")
             val realityEnabled = realityOpts != null
+            val parsedFlow = n.optString("flow", "").takeIf { it != "null" } ?: ""
+            val rawNet = n.optString("network", "").trim().takeIf { it.isNotEmpty() && it != "null" }
+                ?: n.optString("transport", "").trim().takeIf { it.isNotEmpty() && it != "null" }
+            val effectiveNetwork = when {
+                rawNet != null -> rawNet
+                wsOpts != null && !(nodeType.equals("vless", ignoreCase = true) && (realityEnabled || parsedFlow.isNotBlank())) -> "ws"
+                else -> "tcp"
+            }
+            val parsedReduceRtt = when {
+                n.has("reduce-rtt") && !n.isNull("reduce-rtt") -> n.optBoolean("reduce-rtt", false)
+                n.has("reduce_rtt") && !n.isNull("reduce_rtt") -> n.optBoolean("reduce_rtt", false)
+                else -> n.optBoolean("zero-rtt-handshake", false)
+            }
+            val parsedSpiderX = realityOpts?.let { ro ->
+                ro.optString("spider-x", "").takeIf { it.isNotBlank() && it != "null" }
+                    ?: ro.optString("spider_x", "").takeIf { it.isNotBlank() && it != "null" }
+                    ?: ro.optString("spx", "").takeIf { it.isNotBlank() && it != "null" }
+            } ?: ""
             nodesList.add(
                 ProxyNodeItem(
                     name = name,
@@ -778,22 +805,23 @@ object UiJsonParsers {
                     port = n.optInt("port", 443),
                     cipher = n.optString("cipher", ""),
                     encryption = n.optString("encryption", ""),
-                    flow = n.optString("flow", "").takeIf { it != "null" } ?: "",
+                    flow = parsedFlow,
                     realityEnabled = realityEnabled,
                     realityPublicKey = realityOpts?.optString("public-key", "")?.takeIf { it != "null" } ?: "",
                     realityShortId = realityOpts?.optString("short-id", "")?.takeIf { it != "null" } ?: "",
+                    realitySpiderX = parsedSpiderX,
                     clientFingerprint = n.optString("client-fingerprint", "").takeIf { it != "null" } ?: "",
                     alterId = n.optInt("alterId", 0),
                     ports = n.optString("ports", "").takeIf { it != "null" } ?: "",
                     obfs = n.optString("obfs", "").takeIf { it != "null" } ?: "",
                     udpRelayMode = n.optString("udp-relay-mode", "").takeIf { it != "null" } ?: "",
                     congestionController = n.optString("congestion-controller", "").takeIf { it != "null" } ?: "",
-                    zeroRttHandshake = n.optBoolean("zero-rtt-handshake", false),
+                    zeroRttHandshake = parsedReduceRtt,
                     sni = sni,
                     tls = if (realityEnabled) true else if (n.has("tls")) n.optBoolean("tls", defaultTls) else defaultTls,
                     skipCertVerify = n.optBoolean("skip-cert-verify", false),
                     udp = n.optBoolean("udp", true),
-                    network = n.optString("network", "tcp").ifBlank { "tcp" },
+                    network = effectiveNetwork,
                     wsPath = wsOpts?.optString("path", "") ?: "",
                     wsHost = wsHost,
                     maxEarlyData = wsOpts?.optInt("max-early-data", 0) ?: 0,
@@ -1595,6 +1623,34 @@ object UiJsonParsers {
             checkedAtMs = obj.optLong("checkedAtMs", obj.optLong("checked_at_ms", 0L)),
             cached = obj.optBoolean("cached", false),
             error = errRaw,
+        )
+    }
+
+    /**
+     * Parses the JSON response from `NativeBridge.nativeExportNodeJson`.
+     * Preserves `uri` and `yaml` verbatim (do NOT redact exported node credentials), while
+     * redacting any error messages.
+     */
+    fun parseExportedNodeResponse(rawJson: String): Result<ExportedNodeUi> {
+        val obj = runCatching { JSONObject(rawJson) }.getOrNull()
+            ?: return Result.failure(IllegalArgumentException("无法解析节点导出响应"))
+        if (!obj.optBoolean("ok", false)) {
+            val err = formatCleanBackendError(obj.optString("error"), "导出节点失败")
+            return Result.failure(IllegalStateException(err))
+        }
+        val uri = obj.optString("uri", "").trim()
+        val yaml = obj.optString("yaml", "").trim()
+        if (uri.isEmpty() && yaml.isEmpty()) {
+            return Result.failure(IllegalStateException("导出节点内容为空"))
+        }
+        return Result.success(
+            ExportedNodeUi(
+                name = obj.optString("name", "").trim(),
+                protocol = obj.optString("protocol", "").trim(),
+                uri = uri,
+                yaml = yaml,
+                redacted = obj.optBoolean("redacted", false),
+            ),
         )
     }
 }

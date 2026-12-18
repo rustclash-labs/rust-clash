@@ -1,7 +1,9 @@
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    pin::Pin,
     sync::Arc,
+    task::{Context, Poll},
     time::{Duration, Instant},
 };
 
@@ -25,7 +27,7 @@ use crate::{
         SniffOutcomeWithProto, SniffedProtocol, resolve_real_ip_tcp_dial_target,
         sniff_tcp_protocol,
     },
-    outbound::{BoxedStream, OutboundHandler},
+    outbound::{BoxedStream, DynOutbound, OutboundHandler},
     router::Router,
     tracker::{ActiveConnection, TelemetryHub},
 };
@@ -329,14 +331,95 @@ async fn connect_outbound_with_timeout(
     }
 }
 
-fn record_passive_proxy_delay(router: &Router, outbound: &dyn OutboundHandler, elapsed: Duration) {
-    let leaf_outbound = outbound.name();
-    if outbound.exit_category() == "PROXY" && !matches!(leaf_outbound, "DIRECT" | "REJECT") {
-        router.record_passive_delay_if_stale(
-            leaf_outbound,
-            elapsed.as_millis().max(1) as u64,
-            180_000,
-        );
+struct PendingPassiveDelay {
+    router: Arc<Router>,
+    outbound: DynOutbound,
+    elapsed_ms: u64,
+}
+
+impl PendingPassiveDelay {
+    fn maybe_new(router: &Arc<Router>, outbound: &DynOutbound, elapsed: Duration) -> Option<Self> {
+        let leaf_outbound = outbound.name();
+        if outbound.exit_category() == "PROXY" && !matches!(leaf_outbound, "DIRECT" | "REJECT") {
+            Some(Self {
+                router: Arc::clone(router),
+                outbound: Arc::clone(outbound),
+                elapsed_ms: elapsed.as_millis().max(1) as u64,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn record(self) {
+        self.router
+            .record_passive_delay_if_stale(self.outbound.name(), self.elapsed_ms, 180_000);
+    }
+}
+
+/// Zero-allocation `AsyncRead`/`AsyncWrite` wrapper that defers passive delay stamping until
+/// at least 1 downlink byte is received from the remote outbound stream (proving end-to-end
+/// proxy liveness rather than TCP-only accept on 0-RTT protocols such as VLESS/Trojan/SS).
+struct PassiveDelayDownloadObserver<S> {
+    inner: S,
+    pending: Option<PendingPassiveDelay>,
+}
+
+impl<S> PassiveDelayDownloadObserver<S> {
+    fn new(inner: S, pending: Option<PendingPassiveDelay>) -> Self {
+        Self { inner, pending }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for PassiveDelayDownloadObserver<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.pending.is_some() {
+            let before = buf.filled().len();
+            let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+            if matches!(res, Poll::Ready(Ok(())))
+                && buf.filled().len() > before
+                && let Some(pending) = self.pending.take()
+            {
+                pending.record();
+            }
+            res
+        } else {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for PassiveDelayDownloadObserver<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
     }
 }
 
@@ -852,18 +935,22 @@ async fn handle_socks5(
             if let Some(g) = sniff_override_guard.as_mut() {
                 g.mark_established();
             }
-            record_passive_proxy_delay(&router, decision.outbound.as_ref(), dial_start.elapsed());
+            let pending_passive_delay =
+                PendingPassiveDelay::maybe_new(&router, &decision.outbound, dial_start.elapsed());
 
             if !reply_sent {
                 // Success reply: BND.ADDR 0.0.0.0:0
                 tcp.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                     .await?;
             }
-            let mut tracked = RawIpDownloadObserver::new(
-                conn_guard.into_tracked_stream(outbound_stream),
-                sniff_override_guard
-                    .as_ref()
-                    .and_then(|g| g.raw_ip_progress_handle()),
+            let mut tracked = PassiveDelayDownloadObserver::new(
+                RawIpDownloadObserver::new(
+                    conn_guard.into_tracked_stream(outbound_stream),
+                    sniff_override_guard
+                        .as_ref()
+                        .and_then(|g| g.raw_ip_progress_handle()),
+                ),
+                pending_passive_delay,
             );
             let had_prefetched = !prefetched_payload.is_empty();
             if had_prefetched {
@@ -1384,17 +1471,21 @@ async fn handle_http_proxy(
         if let Some(g) = sniff_override_guard.as_mut() {
             g.mark_established();
         }
-        record_passive_proxy_delay(&router, decision.outbound.as_ref(), dial_start.elapsed());
+        let pending_passive_delay =
+            PendingPassiveDelay::maybe_new(&router, &decision.outbound, dial_start.elapsed());
 
         if !reply_sent {
             tcp.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 .await?;
         }
-        let mut tracked = RawIpDownloadObserver::new(
-            conn_guard.into_tracked_stream(outbound_stream),
-            sniff_override_guard
-                .as_ref()
-                .and_then(|g| g.raw_ip_progress_handle()),
+        let mut tracked = PassiveDelayDownloadObserver::new(
+            RawIpDownloadObserver::new(
+                conn_guard.into_tracked_stream(outbound_stream),
+                sniff_override_guard
+                    .as_ref()
+                    .and_then(|g| g.raw_ip_progress_handle()),
+            ),
+            pending_passive_delay,
         );
         let had_prefetched = !prefetched_payload.is_empty();
         if had_prefetched {
@@ -1672,7 +1763,8 @@ async fn handle_http_proxy(
             }
         };
         conn_guard.mark_established();
-        record_passive_proxy_delay(&router, decision.outbound.as_ref(), dial_start.elapsed());
+        let pending_passive_delay =
+            PendingPassiveDelay::maybe_new(&router, &decision.outbound, dial_start.elapsed());
 
         let mut rewritten = String::with_capacity(header_text.len() + 32);
         rewritten.push_str(&format!("{method} {origin_path} {version}\r\n"));
@@ -1708,7 +1800,10 @@ async fn handle_http_proxy(
         }
         rewritten.push_str("\r\n");
 
-        let mut tracked = conn_guard.into_tracked_stream(outbound_stream);
+        let mut tracked = PassiveDelayDownloadObserver::new(
+            conn_guard.into_tracked_stream(outbound_stream),
+            pending_passive_delay,
+        );
         tracked.write_all(rewritten.as_bytes()).await?;
 
         if is_upgrade {
@@ -3359,6 +3454,258 @@ mod tests {
             blocked_res.is_err(),
             "hot-reloaded MixedInboundPolicy must immediately block forbidden UDP targets on live association"
         );
+
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(1), mixed_jh).await;
+    }
+
+    #[tokio::test]
+    async fn mixed_passive_delay_deferred_until_first_downlink_byte_across_socks5_connect_and_http()
+    {
+        struct SimProxy {
+            name: &'static str,
+            connect_delay: Duration,
+            reply: Option<&'static [u8]>,
+            keep_open: bool,
+        }
+
+        #[async_trait::async_trait]
+        impl OutboundHandler for SimProxy {
+            fn name(&self) -> &str {
+                self.name
+            }
+
+            fn protocol(&self) -> &'static str {
+                "VLESS"
+            }
+
+            fn exit_category(&self) -> &'static str {
+                "PROXY"
+            }
+
+            async fn connect_tcp(&self, _target: &TargetAddr) -> io::Result<BoxedStream> {
+                tokio::time::sleep(self.connect_delay).await;
+                let (client_side, mut server_side) = tokio::io::duplex(4096);
+                let reply = self.reply;
+                let keep_open = self.keep_open;
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(2), server_side.read(&mut buf))
+                            .await;
+                    if let Some(bytes) = reply {
+                        let _ = server_side.write_all(bytes).await;
+                        let _ = server_side.flush().await;
+                        if keep_open {
+                            let _ = server_side.read(&mut buf).await;
+                        }
+                    }
+                    let _ = server_side.shutdown().await;
+                });
+                Ok(Box::new(client_side))
+            }
+        }
+
+        let dns = Arc::new(
+            crate::dns::FakeIpDnsEngine::new(&crate::config::DnsConfig::default()).unwrap(),
+        );
+        let mut outbounds: std::collections::HashMap<String, DynOutbound> =
+            std::collections::HashMap::new();
+        outbounds.insert(
+            "s5-blackhole".to_string(),
+            Arc::new(SimProxy {
+                name: "s5-blackhole",
+                connect_delay: Duration::from_millis(20),
+                reply: None,
+                keep_open: false,
+            }),
+        );
+        outbounds.insert(
+            "s5-healthy".to_string(),
+            Arc::new(SimProxy {
+                name: "s5-healthy",
+                connect_delay: Duration::from_millis(20),
+                reply: Some(b"PONG"),
+                keep_open: true,
+            }),
+        );
+        outbounds.insert(
+            "connect-blackhole".to_string(),
+            Arc::new(SimProxy {
+                name: "connect-blackhole",
+                connect_delay: Duration::from_millis(20),
+                reply: None,
+                keep_open: false,
+            }),
+        );
+        outbounds.insert(
+            "connect-healthy".to_string(),
+            Arc::new(SimProxy {
+                name: "connect-healthy",
+                connect_delay: Duration::from_millis(20),
+                reply: Some(b"HELLO"),
+                keep_open: true,
+            }),
+        );
+        outbounds.insert(
+            "http-blackhole".to_string(),
+            Arc::new(SimProxy {
+                name: "http-blackhole",
+                connect_delay: Duration::from_millis(20),
+                reply: None,
+                keep_open: false,
+            }),
+        );
+        outbounds.insert(
+            "http-healthy".to_string(),
+            Arc::new(SimProxy {
+                name: "http-healthy",
+                connect_delay: Duration::from_millis(20),
+                reply: Some(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"),
+                keep_open: false,
+            }),
+        );
+
+        let rules = vec![
+            "DOMAIN,s5-blackhole.example.test,s5-blackhole".to_string(),
+            "DOMAIN,s5-healthy.example.test,s5-healthy".to_string(),
+            "DOMAIN,connect-blackhole.example.test,connect-blackhole".to_string(),
+            "DOMAIN,connect-healthy.example.test,connect-healthy".to_string(),
+            "DOMAIN,http-blackhole.example.test,http-blackhole".to_string(),
+            "DOMAIN,http-healthy.example.test,http-healthy".to_string(),
+            "MATCH,DIRECT".to_string(),
+        ];
+        let router = Arc::new(
+            Router::new(crate::config::RunMode::Rule, outbounds, &[], &rules, dns).unwrap(),
+        );
+        let router_slot = Arc::new(RwLock::new(Arc::clone(&router)));
+        let policy_slot = Arc::new(RwLock::new(MixedInboundPolicy::default()));
+        let hub = Arc::new(TelemetryHub::new());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (mixed_addr, mixed_jh) = spawn_mixed_inbound_with_policy(
+            "127.0.0.1:0",
+            Arc::clone(&router_slot),
+            Arc::clone(&policy_slot),
+            Arc::clone(&hub),
+            shutdown_rx,
+        )
+        .await
+        .unwrap();
+
+        // Helper for SOCKS5 CONNECT to a domain target.
+        let socks5_connect = |host: &'static str| async move {
+            let mut s = TcpStream::connect(mixed_addr).await.unwrap();
+            s.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+            let mut greet = [0u8; 2];
+            s.read_exact(&mut greet).await.unwrap();
+            assert_eq!(greet, [0x05, 0x00]);
+            let mut req = Vec::with_capacity(7 + host.len());
+            req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, host.len() as u8]);
+            req.extend_from_slice(host.as_bytes());
+            req.extend_from_slice(&443u16.to_be_bytes());
+            s.write_all(&req).await.unwrap();
+            let mut rep = [0u8; 10];
+            s.read_exact(&mut rep).await.unwrap();
+            assert_eq!(rep[1], 0x00);
+            s
+        };
+
+        // 1a. SOCKS5 CONNECT blackhole -> EOF with 0 B RX -> no passive delay recorded.
+        {
+            let mut s = socks5_connect("s5-blackhole.example.test").await;
+            s.write_all(b"ping").await.unwrap();
+            let mut buf = [0u8; 16];
+            let n = s.read(&mut buf).await.unwrap();
+            assert_eq!(n, 0);
+        }
+        assert_eq!(router.delays().latest_delay("s5-blackhole"), None);
+
+        // 1b. SOCKS5 CONNECT healthy (long-lived) -> delay recorded promptly on first byte!
+        {
+            let mut s = socks5_connect("s5-healthy.example.test").await;
+            s.write_all(b"ping").await.unwrap();
+            let mut buf = [0u8; 4];
+            s.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"PONG");
+            // Verify delay is stamped BEFORE the long-lived stream is closed.
+            let ms = router
+                .delays()
+                .latest_delay("s5-healthy")
+                .expect("SOCKS5 healthy proxy must stamp passive delay on first RX byte");
+            assert!(ms >= 10, "expected >= 10ms, got {ms}ms");
+        }
+
+        // 2a. HTTP CONNECT blackhole -> EOF with 0 B RX -> no passive delay recorded.
+        {
+            let mut s = TcpStream::connect(mixed_addr).await.unwrap();
+            s.write_all(
+                b"CONNECT connect-blackhole.example.test:443 HTTP/1.1\r\nHost: connect-blackhole.example.test:443\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut hdr = [0u8; 64];
+            let n = s.read(&mut hdr).await.unwrap();
+            assert!(std::str::from_utf8(&hdr[..n]).unwrap().contains("200"));
+            s.write_all(b"tls-client-hello").await.unwrap();
+            let mut resp = [0u8; 16];
+            let rn = s.read(&mut resp).await.unwrap();
+            assert_eq!(rn, 0);
+        }
+        assert_eq!(router.delays().latest_delay("connect-blackhole"), None);
+
+        // 2b. HTTP CONNECT healthy (long-lived) -> delay recorded promptly on first byte!
+        {
+            let mut s = TcpStream::connect(mixed_addr).await.unwrap();
+            s.write_all(
+                b"CONNECT connect-healthy.example.test:443 HTTP/1.1\r\nHost: connect-healthy.example.test:443\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut hdr = [0u8; 64];
+            let n = s.read(&mut hdr).await.unwrap();
+            assert!(std::str::from_utf8(&hdr[..n]).unwrap().contains("200"));
+            s.write_all(b"tls-client-hello").await.unwrap();
+            let mut resp = [0u8; 5];
+            s.read_exact(&mut resp).await.unwrap();
+            assert_eq!(&resp, b"HELLO");
+            let ms = router
+                .delays()
+                .latest_delay("connect-healthy")
+                .expect("HTTP CONNECT healthy proxy must stamp passive delay on first RX byte");
+            assert!(ms >= 10, "expected >= 10ms, got {ms}ms");
+        }
+
+        // 3a. Plain HTTP proxy blackhole -> EOF with 0 B RX -> no passive delay recorded.
+        {
+            let mut s = TcpStream::connect(mixed_addr).await.unwrap();
+            s.write_all(
+                b"GET http://http-blackhole.example.test/ HTTP/1.1\r\nHost: http-blackhole.example.test\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut resp = Vec::new();
+            s.read_to_end(&mut resp).await.unwrap();
+            assert!(resp.is_empty());
+        }
+        assert_eq!(router.delays().latest_delay("http-blackhole"), None);
+
+        // 3b. Plain HTTP proxy healthy -> delay recorded on response bytes!
+        {
+            let mut s = TcpStream::connect(mixed_addr).await.unwrap();
+            s.write_all(
+                b"GET http://http-healthy.example.test/ HTTP/1.1\r\nHost: http-healthy.example.test\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut resp = Vec::new();
+            s.read_to_end(&mut resp).await.unwrap();
+            assert!(std::str::from_utf8(&resp).unwrap().ends_with("ok"));
+            let ms = router
+                .delays()
+                .latest_delay("http-healthy")
+                .expect("Plain HTTP healthy proxy must stamp passive delay on response");
+            assert!(ms >= 10, "expected >= 10ms, got {ms}ms");
+        }
 
         let _ = shutdown_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(1), mixed_jh).await;

@@ -9,6 +9,7 @@ import com.google.zxing.RGBLuminanceSource
 import com.google.zxing.common.GlobalHistogramBinarizer
 import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeWriter
+import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 
 /**
  * Pure-JVM helpers for Android Share Menu / Deep-Link extraction, offline ZXing QR Code
@@ -107,14 +108,20 @@ object NodeImportSupport {
 
     /**
      * Encodes UTF-8 text into ARGB_8888 QR pixels (`Pair(pixels, dimension)`).
+     * Automatically selects `ErrorCorrectionLevel.L` for long payloads (> 600 bytes, e.g. ~2 KB
+     * VLESS+Encryption PQ share URIs) so QR version density remains scannable and fits within the
+     * 2,953-byte QR v40 capacity.
      */
     fun encodeQrCodeToArgbPixels(
         content: String,
         dimension: Int = 256,
     ): Pair<IntArray, Int> {
+        val utf8Bytes = content.toByteArray(Charsets.UTF_8).size
+        val ecLevel = if (utf8Bytes > 600) ErrorCorrectionLevel.L else ErrorCorrectionLevel.M
         val hints = mapOf(
             EncodeHintType.CHARACTER_SET to "UTF-8",
             EncodeHintType.MARGIN to 1,
+            EncodeHintType.ERROR_CORRECTION to ecLevel,
         )
         val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, dimension, dimension, hints)
         val w = matrix.width

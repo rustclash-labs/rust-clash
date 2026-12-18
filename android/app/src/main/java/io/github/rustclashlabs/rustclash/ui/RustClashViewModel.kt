@@ -12,6 +12,7 @@ import androidx.lifecycle.viewModelScope
 import io.github.rustclashlabs.rustclash.ui.model.AppUiState
 import io.github.rustclashlabs.rustclash.ui.model.DiagnosticsFilter
 import io.github.rustclashlabs.rustclash.ui.model.ExitIpUi
+import io.github.rustclashlabs.rustclash.ui.model.ExportedNodeUi
 import io.github.rustclashlabs.rustclash.ui.model.InstalledAppUi
 import io.github.rustclashlabs.rustclash.ui.model.MainDestination
 import io.github.rustclashlabs.rustclash.ui.model.RoutingPresetUi
@@ -994,6 +995,135 @@ class RustClashViewModel(application: Application) : AndroidViewModel(applicatio
             } finally {
                 _uiState.update { it.copy(isSavingModal = false) }
             }
+        }
+    }
+
+    fun upsertNodeFromClone(
+        cloneFrom: String,
+        nodeJson: JSONObject,
+        autoSelect: Boolean,
+        onSuccess: (() -> Unit)? = null,
+    ) {
+        if (_uiState.value.isSavingModal) return
+        val isModal = onSuccess != null
+        val prevOutbound = _uiState.value.effectiveOutbound
+        if (isModal) clearModalError()
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSavingModal = true) }
+            try {
+                if (!ensureNativeLoadedOnIo()) {
+                    reportActionError("Rust 核心库未加载", isModal)
+                    return@launch
+                }
+                val raw = withContext(Dispatchers.IO) {
+                    NativeBridge.nativeUpsertNodeFromCloneJson(
+                        stateDir,
+                        cloneFrom,
+                        nodeJson.toString(),
+                        autoSelect,
+                    )
+                }
+                val resp = runCatching { JSONObject(raw) }.getOrNull()
+                if (resp != null && resp.optBoolean("ok", false)) {
+                    val name = nodeJson.optString("name").trim()
+                    clearModalError()
+                    syncSnapshotQuietly()
+                    refreshProfilesQuietly()
+                    val nextOutbound = _uiState.value.effectiveOutbound
+                    if (nextOutbound != prevOutbound) {
+                        refreshExitIpIfConnected()
+                    }
+                    val message = if (!autoSelect && prevOutbound != "DIRECT" && nextOutbound == prevOutbound) {
+                        "已保存节点副本：$name · 保持当前节点：$prevOutbound"
+                    } else {
+                        "已保存节点副本：$name"
+                    }
+                    emitMessage(message)
+                    onSuccess?.invoke()
+                } else {
+                    val detail = UiJsonParsers.formatCleanBackendError(
+                        resp?.optString("error"),
+                        "保存节点副本失败",
+                    )
+                    reportActionError(detail, isModal)
+                }
+            } finally {
+                _uiState.update { it.copy(isSavingModal = false) }
+            }
+        }
+    }
+
+    fun cloneNodeDirect(
+        sourceName: String,
+        newName: String = "",
+        autoSelect: Boolean = false,
+        onSuccess: (() -> Unit)? = null,
+    ) {
+        val prevOutbound = _uiState.value.effectiveOutbound
+        viewModelScope.launch {
+            if (!ensureNativeLoadedOnIo()) {
+                emitMessage("Rust 核心库未加载")
+                return@launch
+            }
+            val raw = withContext(Dispatchers.IO) {
+                NativeBridge.nativeCloneNodePersisted(stateDir, sourceName, newName, autoSelect)
+            }
+            val resp = runCatching { JSONObject(raw) }.getOrNull()
+            if (resp != null && resp.optBoolean("ok", false)) {
+                syncSnapshotQuietly()
+                refreshProfilesQuietly()
+                if (_uiState.value.effectiveOutbound != prevOutbound) {
+                    refreshExitIpIfConnected()
+                }
+                val addedName = resp.optJSONArray("addedNodes")?.optString(0)?.takeIf { it.isNotBlank() }
+                    ?: newName.trim().ifEmpty { "$sourceName-copy" }
+                emitMessage("已复制节点：$addedName")
+                onSuccess?.invoke()
+            } else {
+                val detail = UiJsonParsers.formatCleanBackendError(
+                    resp?.optString("error"),
+                    "复制节点失败",
+                )
+                emitMessage(detail)
+            }
+        }
+    }
+
+    suspend fun exportNode(
+        nodeName: String,
+        includeSensitive: Boolean,
+    ): Result<ExportedNodeUi> {
+        if (!ensureNativeLoadedOnIo()) {
+            return Result.failure(IllegalStateException("Rust 核心库未加载"))
+        }
+        val raw = withContext(Dispatchers.IO) {
+            runCatching {
+                NativeBridge.nativeExportNodeJson(stateDir, nodeName, includeSensitive)
+            }.getOrNull()
+        } ?: return Result.failure(IllegalStateException("导出节点失败"))
+        return UiJsonParsers.parseExportedNodeResponse(raw)
+    }
+
+    fun quickCopyNodeShareUri(
+        nodeName: String,
+        onCopySensitive: (label: String, text: String, toastMessage: String) -> Unit,
+    ) {
+        viewModelScope.launch {
+            exportNode(nodeName = nodeName, includeSensitive = true)
+                .onSuccess { exported ->
+                    if (exported.uri.isNotBlank()) {
+                        onCopySensitive(
+                            "RustClash Share URI",
+                            exported.uri,
+                            "已复制「$nodeName」分享链接（含密钥，请勿公开分享）",
+                        )
+                    } else {
+                        emitMessage("该节点暂无可用分享链接，请使用「导出 / 分享节点」复制 Clash YAML")
+                    }
+                }
+                .onFailure { err ->
+                    emitMessage(err.message ?: "导出分享链接失败")
+                }
         }
     }
 

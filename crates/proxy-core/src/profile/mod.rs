@@ -9,6 +9,7 @@ pub use transaction::{
 };
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     fs::{self, OpenOptions},
     io::Write,
@@ -31,8 +32,9 @@ use crate::{
         ClashConfig, CompatibilityReport, ProxyGroupConfig, ProxyGroupType, ProxyNodeConfig,
         RuleSanitizationReport, RunMode, SkippedProxyEntry, effective_match_only_target,
         uri::{
-            is_proxy_uri_token, parse_subscription_uris, parse_subscription_uris_best_effort,
-            proxy_node_dedup_key, redact_sensitive_text, try_decode_base64_uri_list,
+            export_proxy_uri, export_proxy_yaml, is_proxy_uri_token, parse_subscription_uris,
+            parse_subscription_uris_best_effort, proxy_node_dedup_key, redact_sensitive_text,
+            try_decode_base64_uri_list,
         },
     },
     crypto::tls::build_tls_client_config,
@@ -76,6 +78,37 @@ impl ImportInputKind {
             Self::HttpsSubscriptionUrl => "https-subscription-url",
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportedNodePayload {
+    pub name: String,
+    pub protocol: String,
+    pub uri: String,
+    pub yaml: String,
+    pub redacted: bool,
+}
+
+/// Serialize a concrete proxy node into its Share URI and standalone Clash YAML representations,
+/// optionally redacting credentials when `include_sensitive == false`.
+pub fn export_node_payload(
+    node: &ProxyNodeConfig,
+    include_sensitive: bool,
+) -> Result<ExportedNodePayload> {
+    let effective = if include_sensitive {
+        Cow::Borrowed(node)
+    } else {
+        Cow::Owned(node.redacted_clone())
+    };
+    let uri = export_proxy_uri(&effective);
+    let yaml = export_proxy_yaml(&effective)?;
+    Ok(ExportedNodePayload {
+        name: node.name().to_string(),
+        protocol: node.protocol_label().to_string(),
+        uri,
+        yaml,
+        redacted: !include_sensitive,
+    })
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -2284,11 +2317,113 @@ impl ProfileManager {
         }
     }
 
+    /// Export a single concrete proxy node from the active profile as Share URI + standalone Clash YAML.
+    /// Returns `ProxyError::Routing` when the node does not exist.
+    pub fn export_active_node(
+        &self,
+        target_name: &str,
+        include_sensitive: bool,
+    ) -> Result<ExportedNodePayload> {
+        let clean_target = target_name.trim();
+        if clean_target.is_empty() {
+            return Err(ProxyError::Config("node name cannot be empty".into()));
+        }
+        let (cfg, _) = self.load_active_config()?;
+        let node = cfg
+            .proxies
+            .iter()
+            .find(|p| p.name() == clean_target)
+            .ok_or_else(|| ProxyError::Routing(format!("node '{clean_target}' not found")))?;
+        export_node_payload(node, include_sensitive)
+    }
+
+    /// Clone an existing concrete proxy node (subscription or manual) into a brand-new manual node
+    /// with all unredacted credentials intact, attached to the source node's proxy groups and
+    /// protected inside `ManualNodesOverlay` across subscription refreshes.
+    pub fn clone_node_in_active(
+        &self,
+        source_name: &str,
+        new_name: Option<&str>,
+        auto_select: bool,
+    ) -> Result<NodeMutationReport> {
+        let clean_src = source_name.trim();
+        if clean_src.is_empty() {
+            return Err(ProxyError::Config(
+                "source node name cannot be empty".into(),
+            ));
+        }
+        let (mut cfg, path) = self.load_active_config()?;
+        let src_pos = cfg
+            .proxies
+            .iter()
+            .position(|p| p.name() == clean_src)
+            .ok_or_else(|| ProxyError::Routing(format!("node '{clean_src}' not found")))?;
+
+        let taken = collect_taken_names(&cfg);
+        let target_name = match new_name.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(desired) => {
+                if matches!(
+                    desired.to_ascii_uppercase().as_str(),
+                    "DIRECT" | "REJECT" | "GLOBAL"
+                ) {
+                    return Err(ProxyError::Config(format!(
+                        "'{desired}' is a reserved built-in routing name"
+                    )));
+                }
+                if taken.contains(desired) {
+                    return Err(ProxyError::Config(format!(
+                        "a proxy or group named '{desired}' already exists"
+                    )));
+                }
+                desired.to_string()
+            }
+            None => uniquify_node_name(&format!("{clean_src}-copy"), &taken),
+        };
+
+        let mut cloned = cfg.proxies[src_pos].clone();
+        cloned.set_name(target_name.clone());
+        let source_groups = collect_group_attachments_for_node(&cfg, clean_src);
+        cfg.proxies.push(cloned);
+
+        let mut selected_groups = self.active_selected_groups();
+        attach_cloned_node_to_groups(
+            &mut cfg,
+            &source_groups,
+            &target_name,
+            &mut selected_groups,
+            auto_select,
+        );
+
+        self.finalize_active_node_upsert(
+            cfg,
+            &path,
+            None,
+            &target_name,
+            vec![target_name.clone()],
+            None,
+            selected_groups,
+        )
+    }
+
     /// Add a new node, or edit / rename an existing node (`original_name = Some("OldName")`),
     /// preserving redacted credentials when unchanged and cascading renames across groups, rules, and selections.
     pub fn upsert_node_in_active(
         &self,
         original_name: Option<&str>,
+        node: ProxyNodeConfig,
+        auto_select: bool,
+    ) -> Result<NodeMutationReport> {
+        self.upsert_node_in_active_with_clone(original_name, None, node, auto_select)
+    }
+
+    /// Add a new node, edit / rename an existing node (`original_name = Some("OldName")`), or
+    /// atomically create a modified clone of an existing node (`original_name = None`,
+    /// `clone_from = Some("SourceName")`) while restoring redacted credentials from the source node
+    /// without mutating it.
+    pub fn upsert_node_in_active_with_clone(
+        &self,
+        original_name: Option<&str>,
+        clone_from: Option<&str>,
         mut node: ProxyNodeConfig,
         auto_select: bool,
     ) -> Result<NodeMutationReport> {
@@ -2306,14 +2441,25 @@ impl ProfileManager {
         }
         node.set_name(new_name.clone());
 
-        let (mut cfg, path) = self.load_active_config()?;
-        let mut selected_groups = self.active_selected_groups();
-        let mut added_nodes = Vec::new();
-        let mut updated_node = None;
         let cleaned_orig = original_name
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
+        let cleaned_clone_from = clone_from
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        if cleaned_orig.is_some() && cleaned_clone_from.is_some() {
+            return Err(ProxyError::Config(
+                "cannot specify both original_name and clone_from".into(),
+            ));
+        }
+
+        let (mut cfg, path) = self.load_active_config()?;
+        let mut selected_groups = self.active_selected_groups();
+        let mut added_nodes = Vec::new();
+        let mut updated_node = None;
 
         if let Some(ref orig_raw) = cleaned_orig {
             let pos = cfg
@@ -2351,6 +2497,31 @@ impl ProfileManager {
                 auto_select,
             );
             updated_node = Some(new_name.clone());
+        } else if let Some(ref src_raw) = cleaned_clone_from {
+            let src_pos = cfg
+                .proxies
+                .iter()
+                .position(|p| p.name() == src_raw)
+                .ok_or_else(|| ProxyError::Routing(format!("node '{src_raw}' not found")))?;
+
+            let taken = collect_taken_names(&cfg);
+            if taken.contains(&new_name) {
+                return Err(ProxyError::Config(format!(
+                    "a proxy or group named '{new_name}' already exists"
+                )));
+            }
+
+            node.restore_credentials_from(&cfg.proxies[src_pos]);
+            let source_groups = collect_group_attachments_for_node(&cfg, src_raw);
+            cfg.proxies.push(node);
+            attach_cloned_node_to_groups(
+                &mut cfg,
+                &source_groups,
+                &new_name,
+                &mut selected_groups,
+                auto_select,
+            );
+            added_nodes.push(new_name.clone());
         } else {
             let taken = collect_taken_names(&cfg);
             if taken.contains(&new_name) {
@@ -2369,10 +2540,32 @@ impl ProfileManager {
             added_nodes.push(new_name.clone());
         }
 
+        self.finalize_active_node_upsert(
+            cfg,
+            &path,
+            cleaned_orig.as_deref(),
+            &new_name,
+            added_nodes,
+            updated_node,
+            selected_groups,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_active_node_upsert(
+        &self,
+        cfg: ClashConfig,
+        path: &Path,
+        cleaned_orig: Option<&str>,
+        new_name: &str,
+        added_nodes: Vec<String>,
+        updated_node: Option<String>,
+        selected_groups: HashMap<String, String>,
+    ) -> Result<NodeMutationReport> {
         let (proxy_count, rule_count) = validate_profile_config(&cfg, &self.extra_ca_der)
             .map_err(|e| ProxyError::config_clean(redact_sensitive_text(&e.to_string())))?;
         let yaml = cfg.to_yaml_string()?;
-        write_atomic_with_backup(&path, &yaml)?;
+        write_atomic_with_backup(path, &yaml)?;
 
         let (active_id, is_sub) = {
             let idx = self.index.lock();
@@ -2385,14 +2578,14 @@ impl ProfileManager {
             (id, is_sub)
         };
         let mut overlay = self.load_manual_overlay(&active_id);
-        let should_track_in_overlay = match &cleaned_orig {
+        let should_track_in_overlay = match cleaned_orig {
             Some(orig_raw) => overlay.proxies.iter().any(|p| p.name() == orig_raw) || is_sub,
             None => true,
         };
         if should_track_in_overlay
             && let Some(saved_node) = cfg.proxies.iter().find(|p| p.name() == new_name)
         {
-            if let Some(ref orig_raw) = cleaned_orig {
+            if let Some(orig_raw) = cleaned_orig {
                 overlay.proxies.retain(|p| p.name() != orig_raw);
                 overlay.group_attachments.remove(orig_raw);
             }
@@ -2401,9 +2594,11 @@ impl ProfileManager {
             } else {
                 overlay.proxies.push(saved_node.clone());
             }
-            let groups = collect_group_attachments_for_node(&cfg, &new_name);
+            let groups = collect_group_attachments_for_node(&cfg, new_name);
             if !groups.is_empty() {
-                overlay.group_attachments.insert(new_name.clone(), groups);
+                overlay
+                    .group_attachments
+                    .insert(new_name.to_string(), groups);
             }
             self.save_manual_overlay(&active_id, &overlay)?;
         }
@@ -3025,6 +3220,67 @@ fn attach_nodes_and_update_selections(
             }
         }
     }
+}
+
+fn attach_cloned_node_to_groups(
+    cfg: &mut ClashConfig,
+    source_groups: &[String],
+    new_name: &str,
+    selected_groups: &mut HashMap<String, String>,
+    auto_select: bool,
+) {
+    if cfg.proxy_groups.is_empty() || source_groups.is_empty() {
+        attach_nodes_and_update_selections(
+            cfg,
+            &[new_name.to_string()],
+            selected_groups,
+            Some(new_name),
+            auto_select,
+        );
+        return;
+    }
+
+    for grp_name in source_groups {
+        if let Some(g) = cfg.proxy_groups.iter_mut().find(|g| &g.name == grp_name) {
+            insert_before_builtins(&mut g.proxies, new_name);
+            if matches!(
+                g.group_type,
+                ProxyGroupType::UrlTest | ProxyGroupType::Fallback
+            ) && g.proxies.iter().any(|m| m != "DIRECT" && m != "REJECT")
+            {
+                g.proxies.retain(|m| m != "DIRECT" && m != "REJECT");
+            }
+        }
+    }
+
+    let primary_group = primary_proxy_group_for_config(cfg);
+    if auto_select {
+        let in_any_select = cfg.proxy_groups.iter().any(|g| {
+            g.group_type == ProxyGroupType::Select && g.proxies.iter().any(|m| m == new_name)
+        });
+        if !in_any_select
+            && let Some(pg) = cfg
+                .proxy_groups
+                .iter_mut()
+                .find(|g| g.name == primary_group && g.group_type == ProxyGroupType::Select)
+        {
+            insert_before_builtins(&mut pg.proxies, new_name);
+        }
+        if let Some(pg) = cfg
+            .proxy_groups
+            .iter()
+            .find(|g| g.name == primary_group && g.group_type == ProxyGroupType::Select)
+            && pg.proxies.iter().any(|m| m == new_name)
+        {
+            selected_groups.insert(pg.name.clone(), new_name.to_string());
+        } else if let Some(first_sel) = cfg.proxy_groups.iter().find(|g| {
+            g.group_type == ProxyGroupType::Select && g.proxies.iter().any(|m| m == new_name)
+        }) {
+            selected_groups.insert(first_sel.name.clone(), new_name.to_string());
+        }
+    }
+
+    *selected_groups = default_selected_groups_for_config(cfg, selected_groups);
 }
 
 fn rule_targets_name(rule_line: &str, target_name: &str) -> bool {
@@ -5898,5 +6154,228 @@ rules:
         assert_eq!(status, 200);
         assert_eq!(decoded.len(), chunk_count * chunk_payload.len());
         writer_task.abort();
+    }
+
+    #[test]
+    fn clone_and_clone_from_and_export_preserve_pq_encryption_and_manual_overlay() {
+        use crate::{
+            config::{REDACTED_SECRET, uri::parse_proxy_uri},
+            outbound::vless::encryption::{config::XorMode, generate_vless_encryption_pair},
+        };
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rust-clash-profile-clone-export-{}",
+            Uuid::new_v4().simple()
+        ));
+        let mgr = ProfileManager::open_or_init(&tmp_dir).expect("init profile manager");
+
+        let pq = generate_vless_encryption_pair(XorMode::Native, true, true).unwrap();
+        let real_uuid = Uuid::parse_str("12345678-1234-4321-abcd-998877665544").unwrap();
+        let initial_yaml = format!(
+            r#"mixed-port: 0
+mode: rule
+dns:
+  enable: false
+proxies:
+  - name: po0-sh-nube-sg-lg
+    type: vless
+    server: 198.51.100.10
+    port: 443
+    uuid: {real_uuid}
+    encryption: "{enc}"
+    tls: false
+    udp: true
+  - name: us-node
+    type: socks5
+    server: 198.51.100.20
+    port: 1080
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies:
+      - po0-sh-nube-sg-lg
+      - us-node
+      - DIRECT
+  - name: HK-Group
+    type: select
+    proxies:
+      - po0-sh-nube-sg-lg
+  - name: US-Group
+    type: select
+    proxies:
+      - us-node
+rules:
+  - MATCH,PROXY
+"#,
+            enc = pq.encryption
+        );
+        let init_cfg = ClashConfig::from_yaml_str(&initial_yaml).unwrap();
+        mgr.persist_active_yaml(&init_cfg, None, None).unwrap();
+
+        // 1. Auto-named clone creates `-copy` attached strictly to source groups and saved to ManualNodesOverlay.
+        let rep1 = mgr
+            .clone_node_in_active("po0-sh-nube-sg-lg", None, false)
+            .expect("first auto-named clone");
+        assert_eq!(rep1.added_nodes, vec!["po0-sh-nube-sg-lg-copy"]);
+        assert_eq!(rep1.config.proxies.len(), 3);
+        let proxy_grp = rep1
+            .config
+            .proxy_groups
+            .iter()
+            .find(|g| g.name == "PROXY")
+            .unwrap();
+        let hk_grp = rep1
+            .config
+            .proxy_groups
+            .iter()
+            .find(|g| g.name == "HK-Group")
+            .unwrap();
+        let us_grp = rep1
+            .config
+            .proxy_groups
+            .iter()
+            .find(|g| g.name == "US-Group")
+            .unwrap();
+        assert!(
+            proxy_grp
+                .proxies
+                .iter()
+                .any(|m| m == "po0-sh-nube-sg-lg-copy")
+        );
+        assert!(hk_grp.proxies.iter().any(|m| m == "po0-sh-nube-sg-lg-copy"));
+        assert!(
+            !us_grp.proxies.iter().any(|m| m == "po0-sh-nube-sg-lg-copy"),
+            "clone must not pollute unrelated proxy groups"
+        );
+
+        // 2. Second auto-named clone increments to `-copy-2`.
+        let rep2 = mgr
+            .clone_node_in_active("po0-sh-nube-sg-lg", None, false)
+            .expect("second auto-named clone");
+        assert_eq!(rep2.added_nodes, vec!["po0-sh-nube-sg-lg-copy-2"]);
+
+        // 3. Atomic clone-and-edit (`upsert_node_in_active_with_clone`) changes entry server/port while
+        //    restoring redacted UUID + PQ encryption from source without modifying source.
+        let edited_clone = ProxyNodeConfig::Vless {
+            name: "hs-gz-sg-lg".into(),
+            server: "203.0.113.88".into(),
+            port: 24433,
+            uuid: Uuid::nil(),
+            encryption: REDACTED_SECRET.into(),
+            tls: false,
+            servername: None,
+            skip_cert_verify: false,
+            alpn: vec![],
+            flow: None,
+            reality_opts: None,
+            client_fingerprint: None,
+            network: None,
+            ws_opts: None,
+            udp: true,
+        };
+        let rep3 = mgr
+            .upsert_node_in_active_with_clone(None, Some("po0-sh-nube-sg-lg"), edited_clone, true)
+            .expect("atomic clone-and-edit");
+        assert_eq!(rep3.added_nodes, vec!["hs-gz-sg-lg"]);
+        assert_eq!(
+            rep3.selected_groups.get("PROXY").map(String::as_str),
+            Some("hs-gz-sg-lg")
+        );
+
+        // Original node must remain completely intact!
+        let orig_node = rep3
+            .config
+            .proxies
+            .iter()
+            .find(|p| p.name() == "po0-sh-nube-sg-lg")
+            .unwrap();
+        assert_eq!(orig_node.server_port(), ("198.51.100.10", 443));
+
+        // Cloned edited node must have new entry AND restored real UUID + real PQ encryption!
+        let new_node = rep3
+            .config
+            .proxies
+            .iter()
+            .find(|p| p.name() == "hs-gz-sg-lg")
+            .unwrap();
+        assert_eq!(new_node.server_port(), ("203.0.113.88", 24433));
+        assert_eq!(new_node.protocol_label(), "VLESS+Encryption");
+        match new_node {
+            ProxyNodeConfig::Vless {
+                uuid, encryption, ..
+            } => {
+                assert_eq!(*uuid, real_uuid);
+                assert_eq!(encryption, &pq.encryption);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        // Cloned nodes must be protected inside ManualNodesOverlay.
+        let active_id = mgr.active_profile_id();
+        let overlay = mgr.load_manual_overlay(&active_id);
+        assert!(
+            overlay
+                .proxies
+                .iter()
+                .any(|p| p.name() == "po0-sh-nube-sg-lg-copy")
+        );
+        assert!(overlay.proxies.iter().any(|p| p.name() == "hs-gz-sg-lg"));
+
+        // 4. Export sensitive vs redacted checks.
+        let sensitive = mgr
+            .export_active_node("hs-gz-sg-lg", true)
+            .expect("export sensitive");
+        assert!(!sensitive.redacted);
+        assert_eq!(sensitive.name, "hs-gz-sg-lg");
+        assert_eq!(sensitive.protocol, "VLESS+Encryption");
+        assert!(sensitive.uri.contains(&real_uuid.to_string()));
+        assert!(sensitive.uri.contains(&pq.encryption));
+        assert!(sensitive.yaml.contains(&pq.encryption));
+        let reparsed_uri = parse_proxy_uri(&sensitive.uri).expect("re-parse exported URI");
+        assert_eq!(reparsed_uri.server_port(), ("203.0.113.88", 24433));
+        assert_eq!(reparsed_uri.protocol_label(), "VLESS+Encryption");
+        let reparsed_yaml =
+            ClashConfig::from_yaml_str(&sensitive.yaml).expect("re-parse exported YAML");
+        assert_eq!(reparsed_yaml.proxies.len(), 1);
+        assert_eq!(reparsed_yaml.proxies[0].name(), "hs-gz-sg-lg");
+
+        let redacted = mgr
+            .export_active_node("hs-gz-sg-lg", false)
+            .expect("export redacted");
+        assert!(redacted.redacted);
+        assert!(!redacted.uri.contains(&real_uuid.to_string()));
+        assert!(!redacted.uri.contains(&pq.encryption));
+        assert!(!redacted.yaml.contains(&real_uuid.to_string()));
+        assert!(!redacted.yaml.contains(&pq.encryption));
+        assert!(redacted.yaml.contains(REDACTED_SECRET));
+
+        // 5. Validation errors: missing source -> Routing error; colliding name / reserved name / both params -> Config error.
+        assert!(matches!(
+            mgr.export_active_node("MissingNode", false),
+            Err(ProxyError::Routing(_))
+        ));
+        assert!(matches!(
+            mgr.clone_node_in_active("MissingNode", None, false),
+            Err(ProxyError::Routing(_))
+        ));
+        assert!(
+            mgr.clone_node_in_active("po0-sh-nube-sg-lg", Some("hs-gz-sg-lg"), false)
+                .is_err()
+        );
+        assert!(
+            mgr.clone_node_in_active("po0-sh-nube-sg-lg", Some("DIRECT"), false)
+                .is_err()
+        );
+        assert!(
+            mgr.upsert_node_in_active_with_clone(
+                Some("hs-gz-sg-lg"),
+                Some("po0-sh-nube-sg-lg"),
+                new_node.clone(),
+                false,
+            )
+            .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

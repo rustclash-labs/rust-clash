@@ -183,6 +183,14 @@ fn build_api_router_with_addr_and_shutdown(
             put(put_update_active_node_api).delete(delete_active_node_api),
         )
         .route(
+            "/profiles/active/nodes/{name}/clone",
+            post(post_clone_active_node_api),
+        )
+        .route(
+            "/profiles/active/nodes/{name}/export",
+            get(get_export_active_node_api),
+        )
+        .route(
             "/profiles/{id}",
             delete(delete_profile_api).patch(patch_profile_settings_api),
         )
@@ -2700,6 +2708,16 @@ struct UpsertNodeReq {
     node: ProxyNodeConfig,
     #[serde(default = "default_true_bool")]
     auto_select: bool,
+    #[serde(default, alias = "clone-from")]
+    clone_from: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct CloneNodeReq {
+    #[serde(default, alias = "new-name")]
+    new_name: Option<String>,
+    #[serde(default, alias = "auto-select")]
+    auto_select: bool,
 }
 
 fn node_mutation_response(
@@ -2786,11 +2804,135 @@ async fn post_create_active_node_api(
                 .into_response();
         }
     };
+    let clone_src = req
+        .clone_from
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let outcome = match clone_src {
+        Some(src) => {
+            engine
+                .upsert_node_from_clone_live(src, req.node, req.auto_select)
+                .await
+        }
+        None => {
+            engine
+                .upsert_node_live(None, req.node, req.auto_select)
+                .await
+        }
+    };
+    match outcome {
+        Ok(report) => node_mutation_response(&engine, &mgr, report),
+        Err(ProxyError::Routing(msg)) => {
+            let safe_msg = crate::config::uri::redact_sensitive_text(&msg);
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "message": safe_msg })),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            let safe_msg = crate::config::uri::redact_sensitive_text(&e.to_string());
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "message": safe_msg })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn post_clone_active_node_api(
+    State(engine): State<Arc<ProxyEngine>>,
+    Path(name): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let req = if body.is_empty() || body.iter().all(|b| b.is_ascii_whitespace()) {
+        CloneNodeReq::default()
+    } else {
+        match serde_json::from_slice::<CloneNodeReq>(&body) {
+            Ok(r) => r,
+            Err(e) => {
+                let safe_msg = crate::config::uri::redact_sensitive_text(&e.to_string());
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "message": format!("invalid clone request payload: {safe_msg}")
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    };
+    let mgr = match ensure_profile_manager(&engine) {
+        Ok(m) => m,
+        Err(e) => {
+            let safe_msg = crate::config::uri::redact_sensitive_text(&e.to_string());
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "message": safe_msg })),
+            )
+                .into_response();
+        }
+    };
     match engine
-        .upsert_node_live(None, req.node, req.auto_select)
+        .clone_node_live(&name, req.new_name.as_deref(), req.auto_select)
         .await
     {
         Ok(report) => node_mutation_response(&engine, &mgr, report),
+        Err(ProxyError::Routing(msg)) => {
+            let safe_msg = crate::config::uri::redact_sensitive_text(&msg);
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "message": safe_msg })),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            let safe_msg = crate::config::uri::redact_sensitive_text(&e.to_string());
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "message": safe_msg })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn get_export_active_node_api(
+    State(engine): State<Arc<ProxyEngine>>,
+    Path(name): Path<String>,
+    auth_ctx: Option<axum::extract::Extension<ControllerSecretContext>>,
+    Query(query): Query<RawYamlQuery>,
+) -> Response {
+    if query.include_sensitive {
+        let ctx = auth_ctx.map(|e| e.0).unwrap_or_default();
+        let live_cfg = engine.config_snapshot();
+        let has_secret = live_cfg
+            .secret
+            .as_ref()
+            .is_some_and(|s| !s.trim().is_empty());
+        if !ctx.started_with_secret || !has_secret || !ctx.has_valid_secret {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "message": "Revealing unredacted credentials via HTTP API requires a controller 'secret' configured at server startup and a valid Bearer token"
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    match engine.export_active_node(&name, query.include_sensitive) {
+        Ok(payload) => (StatusCode::OK, Json(payload)).into_response(),
+        Err(ProxyError::Routing(msg)) => {
+            let safe_msg = crate::config::uri::redact_sensitive_text(&msg);
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "message": safe_msg })),
+            )
+                .into_response()
+        }
         Err(e) => {
             let safe_msg = crate::config::uri::redact_sensitive_text(&e.to_string());
             (
@@ -7107,5 +7249,247 @@ rules:
         let _ = server_handle.await;
         engine.shutdown();
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn http_api_node_clone_clone_from_and_export_secret_gate_e2e() {
+        use crate::{
+            config::uri::parse_proxy_uri,
+            outbound::vless::encryption::{config::XorMode, generate_vless_encryption_pair},
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let pq = generate_vless_encryption_pair(XorMode::Native, true, true).unwrap();
+        let real_uuid = "12345678-1234-4321-abcd-998877665544";
+        let secret_token = "api-export-secret-token-2026";
+
+        let make_yaml = |with_secret: bool| {
+            let secret_line = if with_secret {
+                format!("secret: \"{secret_token}\"\n")
+            } else {
+                String::new()
+            };
+            format!(
+                "{secret_line}mixed-port: 0\nmode: rule\ndns:\n  enable: false\nproxies:\n  - name: PQ-Origin\n    type: vless\n    server: 198.51.100.10\n    port: 443\n    uuid: {real_uuid}\n    encryption: \"{}\"\n    tls: false\n    udp: true\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies:\n      - PQ-Origin\n      - DIRECT\nrules:\n  - MATCH,PROXY\n",
+                pq.encryption
+            )
+        };
+
+        let send_http = |bound: SocketAddr,
+                         method: &'static str,
+                         path: String,
+                         bearer: Option<&'static str>,
+                         body_json: Option<String>| async move {
+            let mut conn = TcpStream::connect(bound).await.unwrap();
+            let auth_hdr = match bearer {
+                Some(tok) => format!("Authorization: Bearer {tok}\r\n"),
+                None => String::new(),
+            };
+            let req = match body_json {
+                Some(b) => format!(
+                    "{method} {path} HTTP/1.1\r\nHost: {bound}\r\n{auth_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                    b.len()
+                ),
+                None => format!(
+                    "{method} {path} HTTP/1.1\r\nHost: {bound}\r\n{auth_hdr}Content-Length: 0\r\nConnection: close\r\n\r\n"
+                ),
+            };
+            conn.write_all(req.as_bytes()).await.unwrap();
+            let mut raw = Vec::new();
+            conn.read_to_end(&mut raw).await.unwrap();
+            let text = String::from_utf8_lossy(&raw).to_string();
+            let (head, body) = text.split_once("\r\n\r\n").unwrap();
+            let status: u16 = head
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(body).unwrap();
+            (status, parsed)
+        };
+
+        // --- Part A: Server started WITHOUT secret -> include_sensitive=true must return 403 ---
+        let tmp_no_secret = std::env::temp_dir().join(format!(
+            "rust-clash-api-export-nosec-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let cfg_a = ClashConfig::from_yaml_str(&make_yaml(false)).unwrap();
+        let mgr_a = ProfileManager::open_or_init(&tmp_no_secret).unwrap();
+        mgr_a.persist_active_yaml(&cfg_a, None, None).unwrap();
+        let eng_a = ProxyEngine::start_with_state_dir(cfg_a, tmp_no_secret.clone())
+            .await
+            .unwrap();
+        eng_a.attach_profile_manager(Arc::clone(&mgr_a));
+        let (stop_a_tx, stop_a_rx) = watch::channel(false);
+        let (bound_a, srv_a) = spawn_api_server("127.0.0.1:0", Arc::clone(&eng_a), stop_a_rx)
+            .await
+            .unwrap();
+
+        let (st_403, body_403) = send_http(
+            bound_a,
+            "GET",
+            "/profiles/active/nodes/PQ-Origin/export?include_sensitive=true".into(),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            st_403, 403,
+            "unauthenticated/no-secret sensitive export must 403: {body_403}"
+        );
+
+        let (st_redacted, body_redacted) = send_http(
+            bound_a,
+            "GET",
+            "/profiles/active/nodes/PQ-Origin/export".into(),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            st_redacted, 200,
+            "redacted export must succeed: {body_redacted}"
+        );
+        assert_eq!(body_redacted["redacted"], true);
+        assert_eq!(body_redacted["name"], "PQ-Origin");
+        assert_eq!(body_redacted["protocol"], "VLESS+Encryption");
+        assert!(
+            !body_redacted["uri"]
+                .as_str()
+                .unwrap()
+                .contains(&pq.encryption)
+        );
+        assert!(
+            !body_redacted["yaml"]
+                .as_str()
+                .unwrap()
+                .contains(&pq.encryption)
+        );
+
+        let _ = stop_a_tx.send(true);
+        let _ = srv_a.await;
+        eng_a.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp_no_secret);
+
+        // --- Part B: Server started WITH secret -> export sensitive 200, 404 missing, clone & clone_from ---
+        let tmp_sec = std::env::temp_dir().join(format!(
+            "rust-clash-api-export-sec-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let cfg_b = ClashConfig::from_yaml_str(&make_yaml(true)).unwrap();
+        let mgr_b = ProfileManager::open_or_init(&tmp_sec).unwrap();
+        mgr_b.persist_active_yaml(&cfg_b, None, None).unwrap();
+        let eng_b = ProxyEngine::start_with_state_dir(cfg_b, tmp_sec.clone())
+            .await
+            .unwrap();
+        eng_b.attach_profile_manager(Arc::clone(&mgr_b));
+        let (stop_b_tx, stop_b_rx) = watch::channel(false);
+        let (bound_b, srv_b) = spawn_api_server("127.0.0.1:0", Arc::clone(&eng_b), stop_b_rx)
+            .await
+            .unwrap();
+
+        // 1. Sensitive export with valid Bearer token succeeds with unredacted URI & YAML.
+        let (st_200, body_200) = send_http(
+            bound_b,
+            "GET",
+            "/profiles/active/nodes/PQ-Origin/export?include_sensitive=true".into(),
+            Some(secret_token),
+            None,
+        )
+        .await;
+        assert_eq!(
+            st_200, 200,
+            "sensitive export with secret must succeed: {body_200}"
+        );
+        assert_eq!(body_200["redacted"], false);
+        assert_eq!(body_200["name"], "PQ-Origin");
+        assert_eq!(body_200["protocol"], "VLESS+Encryption");
+        let uri_str = body_200["uri"].as_str().unwrap();
+        let yaml_str = body_200["yaml"].as_str().unwrap();
+        assert!(uri_str.contains(real_uuid));
+        assert!(uri_str.contains(&pq.encryption));
+        assert!(yaml_str.contains(&pq.encryption));
+        let reparsed = parse_proxy_uri(uri_str).expect("exported URI must reparse");
+        assert_eq!(reparsed.protocol_label(), "VLESS+Encryption");
+
+        // 2. Missing node export returns 404.
+        let (st_404, _) = send_http(
+            bound_b,
+            "GET",
+            "/profiles/active/nodes/NoSuchNode/export?include_sensitive=false".into(),
+            Some(secret_token),
+            None,
+        )
+        .await;
+        assert_eq!(st_404, 404);
+
+        // 3. POST /profiles/active/nodes/{name}/clone with empty body auto-names PQ-Origin-copy.
+        let (st_clone, body_clone) = send_http(
+            bound_b,
+            "POST",
+            "/profiles/active/nodes/PQ-Origin/clone".into(),
+            Some(secret_token),
+            None,
+        )
+        .await;
+        assert_eq!(st_clone, 200, "bodyless clone must succeed: {body_clone}");
+        assert_eq!(body_clone["added-nodes"][0], "PQ-Origin-copy");
+
+        // 4. POST /profiles/active/nodes with `clone_from` clones + edits server/port while restoring redacted PQ secret.
+        let clone_from_payload = serde_json::json!({
+            "clone_from": "PQ-Origin",
+            "auto_select": true,
+            "node": {
+                "type": "vless",
+                "name": "PQ-Relay-Entry",
+                "server": "203.0.113.55",
+                "port": 18443,
+                "uuid": "00000000-0000-0000-0000-000000000000",
+                "encryption": REDACTED_SECRET,
+                "tls": false,
+                "udp": true
+            }
+        })
+        .to_string();
+        let (st_cf, body_cf) = send_http(
+            bound_b,
+            "POST",
+            "/profiles/active/nodes".into(),
+            Some(secret_token),
+            Some(clone_from_payload),
+        )
+        .await;
+        assert_eq!(st_cf, 200, "POST clone_from must succeed: {body_cf}");
+        assert_eq!(body_cf["added-nodes"][0], "PQ-Relay-Entry");
+        assert_eq!(body_cf["selected-groups"]["PROXY"], "PQ-Relay-Entry");
+
+        // Verify the newly cloned+edited node retained the full unredacted PQ encryption & UUID and new entry!
+        let (st_exp2, body_exp2) = send_http(
+            bound_b,
+            "GET",
+            "/profiles/active/nodes/PQ-Relay-Entry/export?include_sensitive=true".into(),
+            Some(secret_token),
+            None,
+        )
+        .await;
+        assert_eq!(st_exp2, 200);
+        assert_eq!(body_exp2["protocol"], "VLESS+Encryption");
+        assert!(
+            body_exp2["uri"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("{real_uuid}@203.0.113.55:18443"))
+        );
+        assert!(body_exp2["uri"].as_str().unwrap().contains(&pq.encryption));
+
+        let _ = stop_b_tx.send(true);
+        let _ = srv_b.await;
+        eng_b.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp_sec);
     }
 }

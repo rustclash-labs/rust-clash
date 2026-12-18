@@ -2,6 +2,7 @@ package io.github.rustclashlabs.rustclash
 
 import android.Manifest
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -12,6 +13,7 @@ import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.os.PersistableBundle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -689,6 +691,8 @@ class MainActivity : AppCompatActivity() {
                     },
                     onOpenBatteryOptimizationSettings = ::openBatteryOptimizationSettings,
                     onCopyExitIp = ::copyExitIpToClipboard,
+                    onCopyTextToClipboard = ::copyTextToClipboard,
+                    onSharePlainText = ::sharePlainText,
                     onExitDemoModeSync = ::exitDemoModeIfActive,
                     onReconcileAsyncMutationDemoExit = ::reconcileDemoModeAfterAsyncMutation,
                 )
@@ -898,12 +902,60 @@ class MainActivity : AppCompatActivity() {
     private fun copyExitIpToClipboard(ip: String) {
         val cleaned = ip.trim()
         if (cleaned.isEmpty()) return
+        copyTextToClipboard(
+            label = "Exit IP",
+            text = cleaned,
+            sensitive = false,
+            toastMessage = "已复制落地 IP：$cleaned",
+        )
+    }
+
+    private fun copyTextToClipboard(
+        label: String,
+        text: String,
+        sensitive: Boolean,
+        toastMessage: String,
+    ) {
+        val cleaned = text.trim()
+        if (cleaned.isEmpty()) {
+            viewModel.emitUiMessage("没有可复制的内容")
+            return
+        }
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         if (cm != null) {
-            cm.setPrimaryClip(ClipData.newPlainText("Exit IP", cleaned))
-            viewModel.emitUiMessage("已复制落地 IP：$cleaned")
+            val clip = ClipData.newPlainText(label, cleaned)
+            if (sensitive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                clip.description.extras = PersistableBundle().apply {
+                    putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                }
+            }
+            cm.setPrimaryClip(clip)
+            viewModel.emitUiMessage(toastMessage)
         } else {
             viewModel.emitUiMessage("无法访问系统剪贴板")
+        }
+    }
+
+    private fun sharePlainText(
+        subject: String,
+        text: String,
+        chooserTitle: String,
+    ) {
+        val cleaned = text.trim()
+        if (cleaned.isEmpty()) {
+            viewModel.emitUiMessage("没有可分享的内容")
+            return
+        }
+        runCatching {
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_SUBJECT, subject)
+                putExtra(Intent.EXTRA_TEXT, cleaned)
+            }
+            val chooser = Intent.createChooser(sendIntent, chooserTitle)
+            startActivity(chooser)
+        }.onFailure {
+            viewModel.emitUiMessage("无法打开系统分享面板，请改用复制功能")
         }
     }
 
@@ -1000,6 +1052,8 @@ internal fun RustClashAppScaffold(
     onSaveDebugReportToFile: () -> Unit = {},
     onOpenBatteryOptimizationSettings: () -> Unit = {},
     onCopyExitIp: (String) -> Unit = {},
+    onCopyTextToClipboard: (label: String, text: String, sensitive: Boolean, toastMessage: String) -> Unit = { _, _, _, _ -> },
+    onSharePlainText: (subject: String, text: String, chooserTitle: String) -> Unit = { _, _, _ -> },
     onExitDemoModeSync: () -> Unit = {},
     onReconcileAsyncMutationDemoExit: () -> Unit = {},
 ) {
@@ -1014,6 +1068,7 @@ internal fun RustClashAppScaffold(
     var showImportSheet by remember { mutableStateOf(false) }
     var showNodeEditor by remember { mutableStateOf(false) }
     var editingNode by remember { mutableStateOf<ProxyNodeItem?>(null) }
+    var cloningFromName by remember { mutableStateOf<String?>(null) }
     var showCustomRulesDialog by remember { mutableStateOf(false) }
     var showYamlEditorDialog by remember { mutableStateOf(false) }
     var awaitingExternalImportDemoExit by remember { mutableStateOf(false) }
@@ -1187,13 +1242,29 @@ internal fun RustClashAppScaffold(
                             onOpenManualCreate = {
                                 viewModel.clearModalError()
                                 editingNode = null
+                                cloningFromName = null
                                 showNodeEditor = true
                             },
                             onOpenNodeEdit = { item ->
                                 viewModel.clearModalError()
                                 editingNode = item
+                                cloningFromName = null
                                 showNodeEditor = true
                             },
+                            onOpenNodeClone = { item ->
+                                viewModel.clearModalError()
+                                editingNode = item
+                                cloningFromName = item.name
+                                showNodeEditor = true
+                            },
+                            onQuickCopyShareUri = { item ->
+                                viewModel.quickCopyNodeShareUri(item.name) { label, text, toast ->
+                                    onCopyTextToClipboard(label, text, true, toast)
+                                }
+                            },
+                            onExportNode = viewModel::exportNode,
+                            onCopyTextToClipboard = onCopyTextToClipboard,
+                            onSharePlainText = onSharePlainText,
                             onDeleteNode = { nodeName ->
                                 viewModel.deleteNode(nodeName)
                                 onReconcileAsyncMutationDemoExit()
@@ -1303,6 +1374,7 @@ internal fun RustClashAppScaffold(
             onOpenManualForm = {
                 viewModel.cancelImportAndClearModalError()
                 editingNode = null
+                cloningFromName = null
                 showNodeEditor = true
             },
             onSubmitImportWithStrict = { payload, dedup, autoSel, subSecs, strictCompat ->
@@ -1325,13 +1397,16 @@ internal fun RustClashAppScaffold(
     if (showNodeEditor) {
         NodeEditorDialog(
             existingNode = editingNode,
+            cloneFromName = cloningFromName,
+            existingNodeNames = state.nodes.map { it.name },
             isSaving = state.isSavingModal,
             backendError = state.modalError,
             onClearBackendError = viewModel::clearModalError,
-            defaultAutoSelect = editingNode == null && viewModel.shouldAutoSelectOnImport(),
+            defaultAutoSelect = editingNode == null && cloningFromName == null && viewModel.shouldAutoSelectOnImport(),
             onDismiss = {
                 if (!state.isSavingModal) {
                     viewModel.clearModalError()
+                    cloningFromName = null
                     showNodeEditor = false
                 }
             },
@@ -1343,6 +1418,20 @@ internal fun RustClashAppScaffold(
                     onSuccess = {
                         if (autoSelect) onExitDemoModeSync() else onReconcileAsyncMutationDemoExit()
                         viewModel.clearModalError()
+                        cloningFromName = null
+                        showNodeEditor = false
+                    },
+                )
+            },
+            onSaveClone = { cloneFrom, nodeJson, autoSelect ->
+                viewModel.upsertNodeFromClone(
+                    cloneFrom = cloneFrom,
+                    nodeJson = nodeJson,
+                    autoSelect = autoSelect,
+                    onSuccess = {
+                        if (autoSelect) onExitDemoModeSync() else onReconcileAsyncMutationDemoExit()
+                        viewModel.clearModalError()
+                        cloningFromName = null
                         showNodeEditor = false
                     },
                 )
