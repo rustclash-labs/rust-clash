@@ -2530,4 +2530,206 @@ class DebugLogManagerTest {
             ),
         )
     }
+
+    @Test
+    fun syntheticErrorOutboundsNeverTriggerProxyAnomalyAlerts() {
+        val nowMs = 1_766_062_947_000L
+        val sessStart = nowMs - 203_000L
+        val unmappedFakeIpJson = """
+            {
+              "ok": true,
+              "vpnRunning": true,
+              "rssBytes": 70500000,
+              "outboundStats": [
+                {
+                  "outbound": "DIRECT",
+                  "protocol": "Direct",
+                  "exitType": "DIRECT",
+                  "connections": 393,
+                  "failures": 2,
+                  "zeroRxCount": 1,
+                  "uploadBytes": 1400000,
+                  "downloadBytes": 12000000
+                },
+                {
+                  "outbound": "UNMAPPED-FAKE-IP",
+                  "protocol": "Error",
+                  "exitType": "ERROR",
+                  "connections": 5,
+                  "failures": 5,
+                  "zeroRxCount": 0,
+                  "uploadBytes": 0,
+                  "downloadBytes": 0
+                },
+                {
+                  "outbound": "ROUTING-ERROR",
+                  "protocol": "Error",
+                  "exitType": "ERROR",
+                  "connections": 6,
+                  "failures": 0,
+                  "zeroRxCount": 6,
+                  "handshakeSamples": 6,
+                  "handshakeP50Ms": 5000,
+                  "handshakeP95Ms": 7000,
+                  "uploadBytes": 1000,
+                  "downloadBytes": 0
+                }
+              ]
+            }
+        """.trimIndent()
+        assertNull(
+            "UNMAPPED-FAKE-IP and ROUTING-ERROR must never trigger PROXY_* alerts",
+            DebugLogManager.evaluateSliceAnomalies(
+                trigger = "anomaly",
+                capturedAtMs = nowMs,
+                sessionStartMs = sessStart,
+                systemMeta = null,
+                nativeSnapshotRawJson = unmappedFakeIpJson,
+                crashBreadcrumb = null,
+            ),
+        )
+    }
+
+    @Test
+    fun tcpPort7ProbesDoNotSuppressGenuineProxyOutageDuringScreenOff() {
+        val nowMs = 1_766_500_000_000L
+        val sessStart = nowMs - 3_600_000L
+        val probeInflatedDirectJson = """
+            {
+              "ok": true,
+              "vpnRunning": true,
+              "rssBytes": 70000000,
+              "outboundStats": [
+                {
+                  "outbound": "DIRECT",
+                  "protocol": "Direct",
+                  "exitType": "DIRECT",
+                  "connections": 50,
+                  "failures": 15,
+                  "probeConnections": 14,
+                  "probeFailures": 14,
+                  "zeroRxCount": 0,
+                  "uploadBytes": 10000,
+                  "downloadBytes": 20000
+                },
+                {
+                  "outbound": "sg-node",
+                  "protocol": "VLESS+Encryption",
+                  "exitType": "PROXY",
+                  "connections": 5,
+                  "failures": 5,
+                  "probeConnections": 0,
+                  "probeFailures": 0,
+                  "zeroRxCount": 0,
+                  "uploadBytes": 0,
+                  "downloadBytes": 0
+                }
+              ]
+            }
+        """.trimIndent()
+        val alert = DebugLogManager.evaluateSliceAnomalies(
+            trigger = "screen-on",
+            capturedAtMs = nowMs,
+            sessionStartMs = sessStart,
+            systemMeta = null,
+            nativeSnapshotRawJson = probeInflatedDirectJson,
+            crashBreadcrumb = null,
+            screenOnMs = 120_000L,
+            screenOffMs = 3_000_000L,
+        )
+        assertNotNull(alert)
+        assertEquals("PROXY_HIGH_FAIL_RATE", alert!!.code)
+        assertTrue(alert.detailZh.contains("sg-node"))
+
+        // Genuine non-probe DIRECT systemic outage still suppresses proxy alerts.
+        val realDirectFreezeJson = probeInflatedDirectJson
+            .replace("\"probeConnections\": 14", "\"probeConnections\": 0")
+            .replace("\"probeFailures\": 14", "\"probeFailures\": 0")
+        assertNull(
+            DebugLogManager.evaluateSliceAnomalies(
+                trigger = "screen-on",
+                capturedAtMs = nowMs,
+                sessionStartMs = sessStart,
+                systemMeta = null,
+                nativeSnapshotRawJson = realDirectFreezeJson,
+                crashBreadcrumb = null,
+                screenOnMs = 120_000L,
+                screenOffMs = 3_000_000L,
+            ),
+        )
+    }
+
+    @Test
+    fun zeroRxBlackholeUsesTcpOnlyBreakdownWhenPresent() {
+        val nowMs = 1_766_500_000_000L
+        val sessStart = nowMs - 600_000L
+        val udpOnlyZeroRxJson = """
+            {
+              "ok": true,
+              "vpnRunning": true,
+              "rssBytes": 70000000,
+              "outboundStats": [
+                {
+                  "outbound": "po0-sg",
+                  "protocol": "VLESS+Encryption",
+                  "exitType": "PROXY",
+                  "connections": 25,
+                  "failures": 0,
+                  "zeroRxCount": 25,
+                  "tcpConnections": 0,
+                  "tcpZeroRxCount": 0,
+                  "tcpDownloadBytes": 0,
+                  "uploadBytes": 48000,
+                  "downloadBytes": 0
+                }
+              ]
+            }
+        """.trimIndent()
+        assertNull(
+            "One-way UDP probes with zero TCP connections must not raise PROXY_ZERO_RX_BLACKHOLE",
+            DebugLogManager.evaluateSliceAnomalies(
+                trigger = "periodic",
+                capturedAtMs = nowMs,
+                sessionStartMs = sessStart,
+                systemMeta = null,
+                nativeSnapshotRawJson = udpOnlyZeroRxJson,
+                crashBreadcrumb = null,
+            ),
+        )
+
+        val tcpBlackholeWithUdpTrafficJson = """
+            {
+              "ok": true,
+              "vpnRunning": true,
+              "rssBytes": 70000000,
+              "outboundStats": [
+                {
+                  "outbound": "po0-sg",
+                  "protocol": "VLESS+Encryption",
+                  "exitType": "PROXY",
+                  "connections": 15,
+                  "failures": 0,
+                  "zeroRxCount": 10,
+                  "tcpConnections": 10,
+                  "tcpZeroRxCount": 10,
+                  "tcpDownloadBytes": 0,
+                  "uploadBytes": 20000,
+                  "downloadBytes": 512
+                }
+              ]
+            }
+        """.trimIndent()
+        val alert = DebugLogManager.evaluateSliceAnomalies(
+            trigger = "periodic",
+            capturedAtMs = nowMs,
+            sessionStartMs = sessStart,
+            systemMeta = null,
+            nativeSnapshotRawJson = tcpBlackholeWithUdpTrafficJson,
+            crashBreadcrumb = null,
+        )
+        assertNotNull(alert)
+        assertEquals("PROXY_ZERO_RX_BLACKHOLE", alert!!.code)
+        assertTrue(alert.detailZh.contains("10/10"))
+    }
 }
+

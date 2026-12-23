@@ -1187,39 +1187,58 @@ async fn spawn_dynamic_dns_server(
     let is_ephemeral = listen_addr
         .parse::<SocketAddr>()
         .is_ok_and(|addr| addr.port() == 0);
-    let max_attempts = if is_ephemeral { 16 } else { 1 };
-    let mut held_udp = Vec::new();
-    let mut bound_pair = None;
-    let mut last_tcp_err = None;
-    for _ in 0..max_attempts {
-        let candidate_udp = UdpSocket::bind(listen_addr).await.map_err(|e| {
+    let (sock, bound, tcp_listener) = if is_ephemeral {
+        // Bind TCP first when allocating an ephemeral port (`:0`): on Windows with
+        // Hyper-V/WinNAT/WSL2, 100-port blocks are often excluded for TCP while still
+        // allocatable for UDP, causing sequential UDP-first retries to hit WSAEACCES.
+        let mut held_tcp = Vec::new();
+        let mut bound_pair = None;
+        let mut last_udp_err = None;
+        for _ in 0..32 {
+            let candidate_tcp = TcpListener::bind(listen_addr).await.map_err(|e| {
+                ProxyError::Io(std::io::Error::new(
+                    e.kind(),
+                    format!("bind DNS TCP {listen_addr}: {e}"),
+                ))
+            })?;
+            let candidate_bound = candidate_tcp.local_addr()?;
+            match UdpSocket::bind(candidate_bound).await {
+                Ok(udp) => {
+                    bound_pair = Some((Arc::new(udp), candidate_bound, candidate_tcp));
+                    break;
+                }
+                Err(e) => {
+                    last_udp_err = Some((candidate_bound, e));
+                    held_tcp.push(candidate_tcp);
+                }
+            }
+        }
+        drop(held_tcp);
+        match bound_pair {
+            Some(pair) => pair,
+            None => {
+                let (failed_bound, e) = last_udp_err.expect("at least one DNS bind attempt ran");
+                return Err(ProxyError::Io(std::io::Error::new(
+                    e.kind(),
+                    format!("bind DNS UDP {failed_bound}: {e}"),
+                )));
+            }
+        }
+    } else {
+        let udp = UdpSocket::bind(listen_addr).await.map_err(|e| {
             ProxyError::Io(std::io::Error::new(
                 e.kind(),
                 format!("bind DNS UDP {listen_addr}: {e}"),
             ))
         })?;
-        let candidate_bound = candidate_udp.local_addr()?;
-        match TcpListener::bind(candidate_bound).await {
-            Ok(tcp) => {
-                bound_pair = Some((Arc::new(candidate_udp), candidate_bound, tcp));
-                break;
-            }
-            Err(e) => {
-                last_tcp_err = Some((candidate_bound, e));
-                held_udp.push(candidate_udp);
-            }
-        }
-    }
-    drop(held_udp);
-    let (sock, bound, tcp_listener) = match bound_pair {
-        Some(pair) => pair,
-        None => {
-            let (failed_bound, e) = last_tcp_err.expect("at least one DNS bind attempt ran");
-            return Err(ProxyError::Io(std::io::Error::new(
+        let bound = udp.local_addr()?;
+        let tcp = TcpListener::bind(bound).await.map_err(|e| {
+            ProxyError::Io(std::io::Error::new(
                 e.kind(),
-                format!("bind DNS TCP {failed_bound}: {e}"),
-            )));
-        }
+                format!("bind DNS TCP {bound}: {e}"),
+            ))
+        })?;
+        (Arc::new(udp), bound, tcp)
     };
 
     let inflight_udp = Arc::new(Semaphore::new(256));
@@ -3928,18 +3947,26 @@ impl ProxyEngine {
             &new_cfg.lan_allowed_ips,
         )?
         .with_blocked_local_ports(compute_blocked_local_ports(&new_cfg, None));
+        let cur_state_dir = self.state_dir();
         let new_dns = Arc::new(FakeIpDnsEngine::with_extra_ca(
             &new_cfg.dns_with_merged_hosts(),
             &extra_ca,
         )?);
+        if prev_router.dns().fake_ip_net() != new_dns.fake_ip_net()
+            && self
+                .persist_fake_ip
+                .load(std::sync::atomic::Ordering::Acquire)
+            && !cur_state_dir.as_os_str().is_empty()
+            && !self.is_demo_sandbox()
+        {
+            let _ = new_dns.load_from_path(&cur_state_dir.join(FAKE_IP_CACHE_FILENAME));
+        }
         new_dns.import_entries_from(prev_router.dns());
-        self.persist_fake_ip_cache();
         let new_outbounds =
             build_outbounds_with_dns(&new_cfg.proxies, &extra_ca, Some(Arc::clone(&new_dns)))?;
         // Only pin `rule_mmdb` when `new_cfg.mmdb_path` is explicitly configured; otherwise leave
         // `None` so online `Country.mmdb` updates in `LIVE_GEODATA` take effect immediately.
         let mmdb = load_optional_mmdb(&new_cfg)?;
-        let cur_state_dir = self.state_dir();
         let new_router = Arc::new(Router::with_providers_mmdb_and_state_dir(
             new_cfg.mode,
             new_outbounds,
@@ -4409,6 +4436,12 @@ impl ProxyEngine {
 
     fn finish_transition_post_commit(&self, post: &TransitionPostCommit) {
         post.prev_router.dns().assignment_notify().notify_waiters();
+        if post.new_router.dns().has_unpersisted_entries()
+            || (post.prev_router.dns().fake_ip_net() != post.new_router.dns().fake_ip_net()
+                && post.new_router.dns().entry_count() > 0)
+        {
+            self.persist_fake_ip_cache();
+        }
         self.sync_controller_discovery();
 
         let valid_ob_set: std::collections::HashSet<&str> = post
@@ -6266,6 +6299,117 @@ rules:
 
         engine.shutdown();
         probe_server.abort();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn reload_overlapping_fake_ip_range_preserves_pool_and_persists_post_commit() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "rust-clash-reload-fakeip-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let cache_path = temp_dir.join(FAKE_IP_CACHE_FILENAME);
+
+        let make_yaml = |fake_ip_range: &str, valid: bool| {
+            let proxy_line = if valid {
+                "  - { name: 'N1', type: socks5, server: '203.0.113.10', port: 1080 }"
+            } else {
+                "  - { name: 'N1', type: socks5, server: '', port: 0 }"
+            };
+            format!(
+                r#"
+mixed-port: 0
+mode: rule
+dns:
+  enable: true
+  listen: "127.0.0.1:0"
+  enhanced-mode: fake-ip
+  fake-ip-range: "{fake_ip_range}"
+  nameserver:
+    - "1.1.1.1:53"
+proxies:
+{proxy_line}
+proxy-groups:
+  - name: "PROXY"
+    type: select
+    proxies: ["N1", "DIRECT"]
+rules:
+  - "MATCH,PROXY"
+"#
+            )
+        };
+
+        let cfg_15 = ClashConfig::from_yaml_str(&make_yaml("198.18.0.0/15", true)).unwrap();
+        let engine = ProxyEngine::start_with_options(
+            cfg_15,
+            temp_dir.clone(),
+            PreconnectPolicy::Desktop,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let ip_alpha = engine.router().dns().assign_fake_ip("alpha.engine.test");
+        let ip_beta = engine.router().dns().assign_fake_ip("beta.engine.test");
+        let ip_upper = std::net::Ipv4Addr::new(198, 19, 0, 7);
+        assert!(
+            engine
+                .router()
+                .dns()
+                .recover_unmapped_fake_ip(ip_upper, "upper.engine.test")
+        );
+        engine.persist_fake_ip_cache();
+
+        let before_fail_disk = std::fs::read_to_string(&cache_path).unwrap();
+        // Assign one more entry in memory without saving, then trigger a failing reload:
+        // fake_ip_cache.json must NOT be clobbered by a failed transition.
+        let _ip_unsaved = engine.router().dns().assign_fake_ip("unsaved.engine.test");
+        let fail_res = engine.reload_yaml(&make_yaml("198.18.0.1/16", false)).await;
+        assert!(fail_res.is_err());
+        assert_eq!(
+            std::fs::read_to_string(&cache_path).unwrap(),
+            before_fail_disk,
+            "failed reload must not overwrite fake_ip_cache.json before commit"
+        );
+
+        // Now reload /15 -> /16 (succeeds): overlapping /16 mappings survive and disk cache updates to /16.
+        engine
+            .reload_yaml(&make_yaml("198.18.0.1/16", true))
+            .await
+            .expect("reload /15 -> /16");
+        assert_eq!(
+            engine.router().dns().lookup_ip("alpha.engine.test"),
+            Some(ip_alpha)
+        );
+        assert_eq!(
+            engine.router().dns().lookup_ip("beta.engine.test"),
+            Some(ip_beta)
+        );
+        assert_eq!(engine.router().dns().lookup_ip("upper.engine.test"), None);
+        let disk_after_16: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cache_path).unwrap()).unwrap();
+        assert_eq!(disk_after_16["fake_ip_range"], "198.18.0.0/16");
+
+        // Reload /16 -> /15: overlapping mappings still stay intact and disk cache updates to /15.
+        engine
+            .reload_yaml(&make_yaml("198.18.0.0/15", true))
+            .await
+            .expect("reload /16 -> /15");
+        assert_eq!(
+            engine.router().dns().lookup_ip("alpha.engine.test"),
+            Some(ip_alpha)
+        );
+        assert_eq!(
+            engine.router().dns().lookup_ip("beta.engine.test"),
+            Some(ip_beta)
+        );
+        let disk_after_15: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cache_path).unwrap()).unwrap();
+        assert_eq!(disk_after_15["fake_ip_range"], "198.18.0.0/15");
+
+        engine.shutdown();
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

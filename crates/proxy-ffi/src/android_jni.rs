@@ -3813,6 +3813,10 @@ pub fn android_activate_profile_core(
             .map_err(|e| redact_sensitive_text(&e.to_string()))?;
 
         // Phase 3: Commit disk + index (rolling back live engine on disk error).
+        let activated_name = redact_sensitive_text(&prepared.profile_name);
+        let activated_proxies = prepared.proxy_count;
+        let activated_rules = prepared.rule_count;
+        let activated_fake_ip = sanitized_cfg.dns.fake_ip_range.clone();
         let commit_res = (|| -> Result<(), String> {
             if needs_sanitize {
                 mgr.persist_profile_yaml(profile_id, &sanitized_cfg, None, Some(&selected_groups))
@@ -3829,6 +3833,12 @@ pub fn android_activate_profile_core(
             );
             return Err(err);
         }
+        engine.hub().push_log(
+            "info",
+            format!(
+                "Activated profile '{activated_name}' ({activated_proxies} nodes, {activated_rules} rules, fake-ip={activated_fake_ip})"
+            ),
+        );
         return android_profiles_snapshot_core(state_dir);
     }
     {
@@ -4762,6 +4772,11 @@ fn build_window_diagnostic_sections(
         failures: usize,
         cancelled: usize,
         zero_rx_count: usize,
+        probe_connections: usize,
+        probe_failures: usize,
+        tcp_connections: usize,
+        tcp_zero_rx_count: usize,
+        tcp_download_bytes: u64,
         upload_bytes: u64,
         download_bytes: u64,
         handshakes: Vec<u64>,
@@ -4783,6 +4798,11 @@ fn build_window_diagnostic_sections(
     for c in &window_conns {
         let weight = c.coalesced_count.max(1) as usize;
         window_connections_total = window_connections_total.saturating_add(weight);
+        let is_tcp = c.metadata.network.eq_ignore_ascii_case("tcp");
+        let is_tcp_probe = proxy_core::tracker::is_tcp_echo_reachability_probe(
+            &c.metadata.network,
+            c.metadata.destination_port,
+        );
         if c.metadata.network.eq_ignore_ascii_case("udp") {
             window_udp = window_udp.saturating_add(weight);
         } else {
@@ -4798,7 +4818,7 @@ fn build_window_diagnostic_sections(
         }
         let is_zero_rx = c.status == "closed" && c.download == 0 && c.upload > 0;
         if is_zero_rx {
-            window_zero_rx += 1;
+            window_zero_rx = window_zero_rx.saturating_add(weight);
         }
         if c.metadata.fake_ip.is_some() {
             window_fake_ip_restored = window_fake_ip_restored.saturating_add(weight);
@@ -4817,13 +4837,23 @@ fn build_window_diagnostic_sections(
             ob_entry.cancelled = ob_entry.cancelled.saturating_add(weight);
         }
         if is_zero_rx {
-            ob_entry.zero_rx_count += 1;
+            ob_entry.zero_rx_count = ob_entry.zero_rx_count.saturating_add(weight);
+        }
+        if is_tcp_probe {
+            ob_entry.probe_connections = ob_entry.probe_connections.saturating_add(weight);
+            if is_failed {
+                ob_entry.probe_failures = ob_entry.probe_failures.saturating_add(weight);
+            }
+        } else if is_tcp {
+            ob_entry.tcp_connections = ob_entry.tcp_connections.saturating_add(weight);
+            ob_entry.tcp_download_bytes = ob_entry.tcp_download_bytes.saturating_add(c.download);
+            if is_zero_rx {
+                ob_entry.tcp_zero_rx_count = ob_entry.tcp_zero_rx_count.saturating_add(weight);
+            }
         }
         ob_entry.upload_bytes = ob_entry.upload_bytes.saturating_add(c.upload);
         ob_entry.download_bytes = ob_entry.download_bytes.saturating_add(c.download);
-        if c.metadata.network.eq_ignore_ascii_case("tcp")
-            && let Some(ms) = c.connect_duration_ms
-        {
+        if is_tcp && let Some(ms) = c.connect_duration_ms {
             ob_entry.handshakes.push(ms);
         }
 
@@ -4869,6 +4899,11 @@ fn build_window_diagnostic_sections(
                     "failures": agg.failures,
                     "cancelled": agg.cancelled,
                     "zeroRxCount": agg.zero_rx_count,
+                    "probeConnections": agg.probe_connections,
+                    "probeFailures": agg.probe_failures,
+                    "tcpConnections": agg.tcp_connections,
+                    "tcpZeroRxCount": agg.tcp_zero_rx_count,
+                    "tcpDownloadBytes": agg.tcp_download_bytes,
                     "handshakeSamples": agg.handshakes.len(),
                     "handshakeP50Ms": p50,
                     "handshakeP95Ms": p95,
@@ -8335,6 +8370,215 @@ rules:
                 .as_str()
                 .unwrap()
                 .contains(&pq.encryption)
+        );
+
+        assert!(stop_android_vpn_core());
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn build_window_diagnostic_sections_separates_tcp_probes_and_tcp_only_zero_rx_and_weights_coalesced()
+     {
+        use proxy_core::tracker::{ConnectionMetadata, ConnectionSnapshot};
+
+        let make_conn = |id: &str,
+                         network: &str,
+                         port: u16,
+                         outbound: &str,
+                         exit_type: &str,
+                         status: &str,
+                         err: Option<&str>,
+                         up: u64,
+                         down: u64,
+                         coalesced: u64| ConnectionSnapshot {
+            id: id.to_string(),
+            metadata: ConnectionMetadata {
+                id: id.to_string(),
+                network: network.to_string(),
+                inbound_type: "TUN".to_string(),
+                source: "198.18.0.1:40000".to_string(),
+                destination_ip: None,
+                destination_port: port,
+                host: format!("{id}.example"),
+                fake_ip: None,
+                process: None,
+                sniffed: false,
+            },
+            upload: up,
+            download: down,
+            start_epoch_ms: 1_000,
+            chains: vec![outbound.to_string()],
+            rule: "Match".to_string(),
+            rule_payload: String::new(),
+            effective_outbound: outbound.to_string(),
+            effective_protocol: if exit_type == "DIRECT" {
+                "Direct".to_string()
+            } else {
+                "VLESS".to_string()
+            },
+            exit_type: exit_type.to_string(),
+            remote_endpoint: String::new(),
+            status: status.to_string(),
+            error: err.map(str::to_string),
+            end_epoch_ms: Some(1_100),
+            connect_duration_ms: if err.is_some() { None } else { Some(45) },
+            coalesced_count: coalesced,
+        };
+
+        let conns = vec![
+            // DIRECT: 1 coalesced TCP :7 probe burst (weight 10, all failed) + 1 normal TCP conn
+            make_conn(
+                "probe7",
+                "tcp",
+                7,
+                "DIRECT",
+                "DIRECT",
+                "failed",
+                Some("TCP connect timed out"),
+                0,
+                0,
+                10,
+            ),
+            make_conn(
+                "direct-ok",
+                "tcp",
+                443,
+                "DIRECT",
+                "DIRECT",
+                "closed",
+                None,
+                100,
+                500,
+                1,
+            ),
+            // PROXY: 1 coalesced UDP zero-RX probe (weight 6) + 2 TCP zero-RX conns (weight 2)
+            make_conn(
+                "udp-probe",
+                "udp",
+                53,
+                "Node-A",
+                "PROXY",
+                "closed",
+                None,
+                64,
+                0,
+                6,
+            ),
+            make_conn(
+                "tcp-zero", "tcp", 443, "Node-A", "PROXY", "closed", None, 128, 0, 2,
+            ),
+        ];
+
+        let sections = build_window_diagnostic_sections(&conns, 500, 2_000, &HashMap::new());
+        assert_eq!(sections.window_zero_rx, 8);
+
+        let direct_stat = sections
+            .outbound_stats_json
+            .iter()
+            .find(|o| o["outbound"] == "DIRECT")
+            .expect("DIRECT stat");
+        assert_eq!(direct_stat["connections"], 11);
+        assert_eq!(direct_stat["failures"], 10);
+        assert_eq!(direct_stat["probeConnections"], 10);
+        assert_eq!(direct_stat["probeFailures"], 10);
+        assert_eq!(direct_stat["tcpConnections"], 1);
+        assert_eq!(direct_stat["tcpZeroRxCount"], 0);
+        assert_eq!(direct_stat["tcpDownloadBytes"], 500);
+
+        let proxy_stat = sections
+            .outbound_stats_json
+            .iter()
+            .find(|o| o["outbound"] == "Node-A")
+            .expect("Node-A stat");
+        assert_eq!(proxy_stat["connections"], 8);
+        assert_eq!(proxy_stat["zeroRxCount"], 8);
+        assert_eq!(proxy_stat["probeConnections"], 0);
+        assert_eq!(proxy_stat["probeFailures"], 0);
+        assert_eq!(proxy_stat["tcpConnections"], 2);
+        assert_eq!(proxy_stat["tcpZeroRxCount"], 2);
+        assert_eq!(proxy_stat["tcpDownloadBytes"], 0);
+    }
+
+    #[test]
+    fn android_activate_profile_core_logs_activation_event_to_important_logs() {
+        let _test_guard = UNIT_TEST_LOCK.lock();
+        let _ = stop_android_vpn_core();
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rust-clash-android-act-log-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let yaml_a = r#"
+mode: rule
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-range: "198.18.0.0/15"
+proxies:
+  - name: "Node-A"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+proxy-groups:
+  - name: "PROXY"
+    type: select
+    proxies: ["Node-A"]
+rules:
+  - "MATCH,PROXY"
+"#;
+        let yaml_b = r#"
+mode: rule
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-range: "198.18.0.1/16"
+proxies:
+  - name: "Node-B"
+    type: socks5
+    server: 198.51.100.20
+    port: 1080
+proxy-groups:
+  - name: "PROXY"
+    type: select
+    proxies: ["Node-B"]
+rules:
+  - "MATCH,PROXY"
+"#;
+        let imp_a = android_import_unified_core(&tmp_dir, yaml_a, true, true).expect("import A");
+        let id_a = imp_a["importedProfileId"]
+            .as_str()
+            .expect("profile A id")
+            .to_string();
+        let imp_b = android_import_unified_core(&tmp_dir, yaml_b, true, false).expect("import B");
+        let id_b = imp_b["importedProfileId"]
+            .as_str()
+            .expect("profile B id")
+            .to_string();
+        assert_ne!(id_b, id_a);
+
+        let protector = Arc::new(CallbackSocketProtector::counting(
+            "unit-activate-log",
+            false,
+        ));
+        start_android_vpn_with_options(
+            #[cfg(unix)]
+            None,
+            Some(&tmp_dir),
+            "",
+            false,
+            false,
+            protector,
+        )
+        .expect("start live VPN");
+
+        let _ = android_activate_profile_core(&tmp_dir, &id_b).expect("activate B live");
+        let (_, engine) = live_runtime_and_engine().expect("live engine");
+        let logs = engine.hub().important_logs();
+        assert!(
+            logs.iter()
+                .any(|l| l.payload.contains("Activated profile '")
+                    && l.payload.contains("fake-ip=198.18.0.1/16")),
+            "expected profile activation log in important_logs, got: {logs:?}"
         );
 
         assert!(stop_android_vpn_core());

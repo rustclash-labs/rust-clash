@@ -2837,3 +2837,74 @@ fn clear_transient_failure_state_preserves_positive_and_nxdomain_while_clearing_
         );
     }
 }
+
+#[test]
+fn overlapping_fake_ip_range_import_and_persistence_preserve_mappings_and_reject_disjoint() {
+    let persist_path = std::env::temp_dir().join(format!(
+        "rust-clash-fakeip-overlap-{:032x}.json",
+        rand::random::<u128>()
+    ));
+
+    // 1. Allocate domains in /16 (normalized from 198.18.0.1/16) and hot-import into /15.
+    let cfg_16 = DnsConfig {
+        fake_ip_range: "198.18.0.1/16".to_string(),
+        ..DnsConfig::default()
+    };
+    let eng_16 = FakeIpDnsEngine::new(&cfg_16).unwrap();
+    let ip_a = eng_16.assign_fake_ip("alpha.overlap.test");
+    let ip_b = eng_16.assign_fake_ip("beta.overlap.test");
+    eng_16.save_to_path(&persist_path).unwrap();
+    assert!(!eng_16.has_unpersisted_entries());
+
+    let cfg_15 = DnsConfig {
+        fake_ip_range: "198.18.0.0/15".to_string(),
+        ..DnsConfig::default()
+    };
+    let eng_15 = FakeIpDnsEngine::new(&cfg_15).unwrap();
+    eng_15.import_entries_from(&eng_16);
+    assert_eq!(eng_15.lookup_ip("alpha.overlap.test"), Some(ip_a));
+    assert_eq!(eng_15.lookup_ip("beta.overlap.test"), Some(ip_b));
+    assert_eq!(
+        eng_15.lookup_domain(IpAddr::V4(ip_a)).as_deref(),
+        Some("alpha.overlap.test")
+    );
+    assert!(
+        eng_15.has_unpersisted_entries(),
+        "importing across differing overlapping CIDRs must mark engine dirty for re-persistence"
+    );
+    let ip_c = eng_15.assign_fake_ip("gamma.overlap.test");
+    assert_ne!(ip_c, ip_a);
+    assert_ne!(ip_c, ip_b);
+
+    // 2. Save /15 cache including an IP in 198.19.x.x, then load into /16:
+    //    overlapping 198.18.x.x entries are kept; out-of-range 198.19.0.5 is skipped safely.
+    let upper_half_ip = Ipv4Addr::new(198, 19, 0, 5);
+    assert!(eng_15.recover_unmapped_fake_ip(upper_half_ip, "upper.half.test"));
+    eng_15.save_to_path(&persist_path).unwrap();
+
+    let eng_16_reloaded = FakeIpDnsEngine::new(&cfg_16).unwrap();
+    let loaded = eng_16_reloaded.load_from_path(&persist_path);
+    assert_eq!(loaded, 3);
+    assert_eq!(eng_16_reloaded.lookup_ip("alpha.overlap.test"), Some(ip_a));
+    assert_eq!(eng_16_reloaded.lookup_ip("beta.overlap.test"), Some(ip_b));
+    assert_eq!(eng_16_reloaded.lookup_ip("gamma.overlap.test"), Some(ip_c));
+    assert_eq!(eng_16_reloaded.lookup_ip("upper.half.test"), None);
+    assert_eq!(
+        eng_16_reloaded.lookup_domain(IpAddr::V4(upper_half_ip)),
+        None
+    );
+
+    // 3. Disjoint CIDR rejects both persisted load and live import while keeping telemetry counters.
+    eng_15.total_queries.store(42, Ordering::Relaxed);
+    let cfg_disjoint = DnsConfig {
+        fake_ip_range: "10.200.0.0/16".to_string(),
+        ..DnsConfig::default()
+    };
+    let eng_disjoint = FakeIpDnsEngine::new(&cfg_disjoint).unwrap();
+    assert_eq!(eng_disjoint.load_from_path(&persist_path), 0);
+    eng_disjoint.import_entries_from(&eng_15);
+    assert_eq!(eng_disjoint.entry_count(), 0);
+    assert_eq!(eng_disjoint.total_queries(), 42);
+
+    let _ = std::fs::remove_file(&persist_path);
+}
