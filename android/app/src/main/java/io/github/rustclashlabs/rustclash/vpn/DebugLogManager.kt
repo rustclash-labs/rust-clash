@@ -915,6 +915,8 @@ object DebugLogManager {
             // Detect OEM lock-screen background UID network cuts (e.g. Honor MagicOS PowerGenie/iAware
             // 30m screen-off firewall, Doze, or physical underlying link loss) where DIRECT fails
             // systemically alongside PROXY, avoiding false alarms blaming a healthy proxy node.
+            // Exclude synthetic TCP :7 (`InetAddress.isReachable`) probes so background probe timeouts
+            // never inflate DIRECT's failure rate and silence genuine proxy outages.
             var directConns = 0L
             var directFails = 0L
             for (i in 0 until outArr.length()) {
@@ -922,8 +924,12 @@ object DebugLogManager {
                 val rawName = o.optString("outbound", "").trim()
                 val exitType = o.optString("exitType", "").trim().uppercase(Locale.ROOT)
                 if (rawName.equals("DIRECT", ignoreCase = true) || exitType == "DIRECT") {
-                    directConns += o.optLong("connections", 0L).coerceAtLeast(0L)
-                    directFails += o.optLong("failures", 0L).coerceAtLeast(0L)
+                    val totalConns = o.optLong("connections", 0L).coerceAtLeast(0L)
+                    val totalFails = o.optLong("failures", 0L).coerceAtLeast(0L)
+                    val probeConns = o.optLong("probeConnections", 0L).coerceIn(0L, totalConns)
+                    val probeFails = o.optLong("probeFailures", 0L).coerceIn(0L, totalFails)
+                    directConns += (totalConns - probeConns).coerceAtLeast(0L)
+                    directFails += (totalFails - probeFails).coerceAtLeast(0L)
                 }
             }
             val hasProlongedScreenOffOrLinkCut =
@@ -943,17 +949,16 @@ object DebugLogManager {
                     val o = outArr.optJSONObject(i) ?: continue
                     val rawName = o.optString("outbound", "").trim()
                     val exitType = o.optString("exitType", "").trim().uppercase(Locale.ROOT)
-                    if (rawName.isEmpty() ||
-                        rawName.equals("DIRECT", ignoreCase = true) ||
-                        rawName.equals("REJECT", ignoreCase = true) ||
-                        exitType == "DIRECT" ||
-                        exitType == "REJECT"
-                    ) {
+                    if (isNonProxyOutboundForAnomaly(rawName, exitType)) {
                         continue
                     }
                     val safeNode = NodeImportSupport.redactSecretsForUi(rawName)
-                    val conns = o.optInt("connections", 0)
-                    val fails = o.optInt("failures", 0)
+                    val totalConns = o.optInt("connections", 0).coerceAtLeast(0)
+                    val totalFails = o.optInt("failures", 0).coerceAtLeast(0)
+                    val probeConns = o.optInt("probeConnections", 0).coerceIn(0, totalConns)
+                    val probeFails = o.optInt("probeFailures", 0).coerceIn(0, totalFails)
+                    val conns = (totalConns - probeConns).coerceAtLeast(0)
+                    val fails = (totalFails - probeFails).coerceAtLeast(0)
                     val allFailed = conns >= 3 && fails == conns
                     val highFailRatio = fails >= 4 && conns >= 4 && (fails * 100) >= (conns * 35)
                     if (allFailed || highFailRatio) {
@@ -976,32 +981,32 @@ object DebugLogManager {
                     val o = outArr.optJSONObject(i) ?: continue
                     val rawName = o.optString("outbound", "").trim()
                     val exitType = o.optString("exitType", "").trim().uppercase(Locale.ROOT)
-                    if (rawName.isEmpty() ||
-                        rawName.equals("DIRECT", ignoreCase = true) ||
-                        rawName.equals("REJECT", ignoreCase = true) ||
-                        exitType == "DIRECT" ||
-                        exitType == "REJECT"
-                    ) {
+                    if (isNonProxyOutboundForAnomaly(rawName, exitType)) {
                         continue
                     }
-                    val conns = o.optInt("connections", 0)
+                    val useTcpOnly = o.has("tcpConnections") && o.has("tcpZeroRxCount")
+                    val evalConns = if (useTcpOnly) o.optInt("tcpConnections", 0) else o.optInt("connections", 0)
                     val fails = o.optInt("failures", 0)
-                    val zeroRx = o.optInt("zeroRxCount", 0)
-                    val downBytes = o.optLong("downloadBytes", 0L)
-                    if (conns >= 5 && zeroRx > 0 && downBytes == 0L && (zeroRx.toLong() * 100L) >= (conns.toLong() * 80L)) {
+                    val evalZeroRx = if (useTcpOnly) o.optInt("tcpZeroRxCount", 0) else o.optInt("zeroRxCount", 0)
+                    val evalDownBytes = if (useTcpOnly && o.has("tcpDownloadBytes")) {
+                        o.optLong("tcpDownloadBytes", 0L)
+                    } else {
+                        o.optLong("downloadBytes", 0L)
+                    }
+                    if (evalConns >= 5 && evalZeroRx > 0 && evalDownBytes == 0L && (evalZeroRx.toLong() * 100L) >= (evalConns.toLong() * 80L)) {
                         val safeNode = NodeImportSupport.redactSecretsForUi(rawName)
                         val zeroRxId = "proxy_zero_rx:$sessionBucket:$safeNode:$timeWindowBucket"
                         if (zeroRxId in dismissedAnomalyIds) {
                             continue
                         }
-                        val pct = (zeroRx * 100) / conns
+                        val pct = (evalZeroRx * 100) / evalConns
                         return DebugAnomalyAlertUi(
                             id = zeroRxId,
                             detectedAtMs = capturedAtMs,
                             severity = "warning",
                             code = "PROXY_ZERO_RX_BLACKHOLE",
                             headlineZh = "代理节点疑似断流黑洞（无下行数据）",
-                            detailZh = "节点 $safeNode TCP 已连通（fail=$fails）但下行流量为 0 B，zeroRx 达 $zeroRx/$conns 次 ($pct%)；常见于加密参数、UUID、密码或协议不匹配，请核对节点配置或导出日志排查。",
+                            detailZh = "节点 $safeNode TCP 已连通（fail=$fails）但下行流量为 0 B，zeroRx 达 $evalZeroRx/$evalConns 次 ($pct%)；常见于加密参数、UUID、密码或协议不匹配，请核对节点配置或导出日志排查。",
                         )
                     }
                 }
@@ -1010,12 +1015,7 @@ object DebugLogManager {
                 val o = outArr.optJSONObject(i) ?: continue
                 val rawName = o.optString("outbound", "").trim()
                 val exitType = o.optString("exitType", "").trim().uppercase(Locale.ROOT)
-                if (rawName.isEmpty() ||
-                    rawName.equals("DIRECT", ignoreCase = true) ||
-                    rawName.equals("REJECT", ignoreCase = true) ||
-                    exitType == "DIRECT" ||
-                    exitType == "REJECT"
-                ) {
+                if (isNonProxyOutboundForAnomaly(rawName, exitType)) {
                     continue
                 }
                 val conns = o.optInt("connections", 0)
@@ -1063,6 +1063,18 @@ object DebugLogManager {
         }
 
         return null
+    }
+
+    private fun isNonProxyOutboundForAnomaly(rawName: String, exitType: String): Boolean {
+        if (rawName.isEmpty()) return true
+        if (rawName.equals("DIRECT", ignoreCase = true) ||
+            rawName.equals("REJECT", ignoreCase = true) ||
+            rawName.equals("UNMAPPED-FAKE-IP", ignoreCase = true) ||
+            rawName.equals("ROUTING-ERROR", ignoreCase = true)
+        ) {
+            return true
+        }
+        return exitType == "DIRECT" || exitType == "REJECT" || exitType == "ERROR"
     }
 
     private fun hasOsFirewallEpermEvidence(nativeObj: JSONObject): Boolean {
@@ -2127,9 +2139,18 @@ object DebugLogManager {
             val maxHs = if (o.isNull("handshakeMaxMs")) "-" else "${o.optLong("handshakeMaxMs")}ms"
             val cancelled = o.optInt("cancelled", 0)
             val cancelledPart = if (cancelled > 0) " cancelled=`$cancelled`" else ""
+            val probeFails = o.optInt("probeFailures", 0)
+            val probeFailsPart = if (probeFails > 0) " probeFails=`$probeFails`" else ""
+            val zeroRx = o.optInt("zeroRxCount")
+            val zeroRxPart = if (o.has("tcpZeroRxCount")) {
+                val tcpZeroRx = o.optInt("tcpZeroRxCount", zeroRx)
+                if (zeroRx > tcpZeroRx) "zeroRx=`$zeroRx` (tcp=`$tcpZeroRx`)" else "zeroRx=`$zeroRx`"
+            } else {
+                "zeroRx=`$zeroRx`"
+            }
             sb.appendLine(
-                "- `$name` ($proto): conns=`${o.optInt("connections")}` fail=`${o.optInt("failures")}` " +
-                    "zeroRx=`${o.optInt("zeroRxCount")}`$cancelledPart probe=`$probe` handshake(p50/p95/max)=`$p50 / $p95 / $maxHs` " +
+                "- `$name` ($proto): conns=`${o.optInt("connections")}` fail=`${o.optInt("failures")}`$probeFailsPart " +
+                    "$zeroRxPart$cancelledPart probe=`$probe` handshake(p50/p95/max)=`$p50 / $p95 / $maxHs` " +
                     "up=`${formatBytesCompact(o.optLong("uploadBytes"))}` down=`${formatBytesCompact(o.optLong("downloadBytes"))}`",
             )
         }

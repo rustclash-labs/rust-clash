@@ -999,7 +999,8 @@ impl FakeIpDnsEngine {
         })
     }
 
-    /// Preserve active Fake-IP <-> domain mappings across a config hot-reload when `fake-ip-range` matches.
+    /// Preserve active Fake-IP <-> domain mappings across a config hot-reload when `fake-ip-range`
+    /// overlaps (e.g., `198.18.0.0/16` <-> `198.18.0.0/15`). Out-of-range IPs are skipped per entry.
     pub fn import_entries_from(&self, prev: &FakeIpDnsEngine) {
         self.total_queries
             .store(prev.total_queries(), Ordering::Relaxed);
@@ -1035,25 +1036,29 @@ impl FakeIpDnsEngine {
             prev.upstream_max_ms.load(Ordering::Relaxed),
             Ordering::Relaxed,
         );
-        if prev.net != self.net {
+        if !crate::config::ipv4_nets_overlap(prev.net, self.net) {
             return;
         }
         let prev_unpersisted = prev.has_unpersisted_entries();
         let entries = prev.entries_snapshot();
-        {
+        let mut imported = 0usize;
+        let should_mark_dirty = {
             let mut guard = self.pool.lock();
             for entry in entries.into_iter().rev() {
                 if let Ok(v4) = entry.ip.parse::<Ipv4Addr>()
                     && !self.should_bypass_fake_ip(&entry.domain)
+                    && guard.insert_preserved(v4, &entry.domain, self.net)
                 {
-                    let _ = guard.insert_preserved(v4, &entry.domain, self.net);
+                    imported += 1;
                 }
             }
-            if prev_unpersisted {
+            let mark_dirty = prev_unpersisted || (prev.net != self.net && imported > 0);
+            if mark_dirty {
                 self.dirty_revision.fetch_add(1, Ordering::AcqRel);
             }
-        }
-        if prev_unpersisted {
+            mark_dirty
+        };
+        if should_mark_dirty {
             self.assignment_notify.notify_one();
         }
     }
@@ -3154,7 +3159,8 @@ impl FakeIpDnsEngine {
     }
 
     /// Restore persisted Fake-IP <-> domain mappings from `path`, preserving MRU order and
-    /// skipping missing/corrupt files, mismatched `fake-ip-range`, entries older than 7 days, or bypassed domains.
+    /// skipping missing/corrupt files, disjoint `fake-ip-range` CIDRs, entries older than 7 days,
+    /// out-of-range IPs, or bypassed domains.
     pub fn load_from_path(&self, path: &std::path::Path) -> usize {
         let Ok(raw) = std::fs::read(path) else {
             return 0;
@@ -3162,7 +3168,13 @@ impl FakeIpDnsEngine {
         let Ok(parsed) = serde_json::from_slice::<PersistedFakeIpState>(&raw) else {
             return 0;
         };
-        if parsed.version != 1 || parsed.fake_ip_range != self.net.to_string() {
+        if parsed.version != 1 {
+            return 0;
+        }
+        let Ok(persisted_net) = parsed.fake_ip_range.parse::<Ipv4Net>().map(|n| n.trunc()) else {
+            return 0;
+        };
+        if !crate::config::ipv4_nets_overlap(persisted_net, self.net) {
             return 0;
         }
         let now_ms = current_epoch_ms();
