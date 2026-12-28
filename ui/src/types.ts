@@ -331,6 +331,33 @@ export type ProxyNodeConfigPayload =
       sni?: string | null;
       "skip-cert-verify"?: boolean;
       headers?: Record<string, string>;
+    }
+  | {
+      type: "naive";
+      name: string;
+      server: string;
+      port: number;
+      protocol?: string;
+      username?: string | null;
+      password?: string | null;
+      sni?: string | null;
+      "skip-cert-verify"?: boolean;
+      ca?: string | null;
+      alpn?: string[];
+      "ech-opts"?: {
+        enable: boolean;
+        config?: string | null;
+        "query-server-name"?: string | null;
+      } | null;
+      padding?: boolean;
+      "insecure-concurrency"?: number | null;
+      "idle-timeout"?: number | null;
+      "tunnel-timeout"?: number | null;
+      "extra-headers"?: Record<string, string>;
+      "congestion-controller"?: string | null;
+      udp?: boolean;
+      "udp-over-tcp"?: boolean;
+      "udp-over-tcp-version"?: number;
     };
 
 export interface SkippedProxyEntry {

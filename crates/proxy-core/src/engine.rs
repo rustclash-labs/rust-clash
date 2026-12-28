@@ -45,6 +45,7 @@ use crate::{
         hysteria2::{
             Hysteria2Outbound, Hysteria2OutboundConfig, parse_hy2_bandwidth_bytes_per_sec,
         },
+        naive::{NaiveEchConfig, NaiveOutbound, NaiveOutboundConfig, NaiveProtocol},
         quic_common::QuicCongestionControl,
         socks5::{Socks5Outbound, Socks5OutboundConfig},
         ss::{ShadowsocksOutbound, spawn_ss_server},
@@ -443,6 +444,102 @@ pub fn build_outbounds_with_dns(
                     dns.clone(),
                 )
                 .map_err(|e| ProxyError::Config(format!("HTTP proxy node '{name}': {e}")))?;
+                map.insert(name.clone(), Arc::new(ob));
+            }
+            ProxyNodeConfig::Naive {
+                name,
+                server,
+                port,
+                protocol,
+                username,
+                password,
+                sni,
+                skip_cert_verify,
+                ca,
+                alpn,
+                ech_opts,
+                padding,
+                insecure_concurrency,
+                idle_timeout,
+                tunnel_timeout,
+                extra_headers,
+                congestion_controller,
+                udp,
+                udp_over_tcp,
+                udp_over_tcp_version,
+            } => {
+                let parsed_proto = NaiveProtocol::parse_opt(Some(protocol.as_str()))
+                    .map_err(|e| ProxyError::Config(format!("NaiveProxy node '{name}': {e}")))?;
+                let congestion = QuicCongestionControl::parse_opt(congestion_controller.as_deref())
+                    .map_err(|e| ProxyError::Config(format!("NaiveProxy node '{name}': {e}")))?;
+                let ech = match ech_opts {
+                    Some(opts) if opts.enable => {
+                        let static_config_list = match opts
+                            .config
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            Some(b64) => {
+                                let raw = crate::config::uri::decode_b64_flexible(b64).ok_or_else(
+                                    || {
+                                        ProxyError::Config(format!(
+                                            "NaiveProxy node '{name}': invalid base64 in ech-opts.config"
+                                        ))
+                                    },
+                                )?;
+                                Some(raw)
+                            }
+                            None => None,
+                        };
+                        let query_server_name = opts
+                            .query_server_name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| sni.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+                            .unwrap_or(server.as_str())
+                            .to_string();
+                        Some(NaiveEchConfig {
+                            static_config_list,
+                            query_server_name,
+                        })
+                    }
+                    _ => None,
+                };
+                let alpn_bytes = alpn
+                    .iter()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.as_bytes().to_vec())
+                    .collect();
+                let ob = NaiveOutbound::new_with_dns(
+                    NaiveOutboundConfig {
+                        name: name.clone(),
+                        server: server.clone(),
+                        port: *port,
+                        username: username.clone(),
+                        password: password.clone(),
+                        protocol: parsed_proto,
+                        sni: sni.clone(),
+                        skip_cert_verify: *skip_cert_verify,
+                        custom_ca_pem: ca.clone(),
+                        extra_ca_der: extra_ca_der.to_vec(),
+                        alpn: alpn_bytes,
+                        ech,
+                        padding: *padding,
+                        insecure_concurrency: insecure_concurrency.unwrap_or(1),
+                        idle_timeout: Duration::from_secs(idle_timeout.unwrap_or(0)),
+                        tunnel_timeout: Duration::from_secs(tunnel_timeout.unwrap_or(0)),
+                        extra_headers: extra_headers.clone(),
+                        congestion,
+                        udp: *udp,
+                        udp_over_tcp: *udp_over_tcp,
+                        udp_over_tcp_version: *udp_over_tcp_version,
+                    },
+                    dns.clone(),
+                )
+                .map_err(|e| ProxyError::Config(format!("NaiveProxy node '{name}': {e}")))?;
                 map.insert(name.clone(), Arc::new(ob));
             }
         }

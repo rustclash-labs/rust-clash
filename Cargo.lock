@@ -1676,6 +1676,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "h2"
+version = "0.4.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8"
+dependencies = [
+ "atomic-waker",
+ "bytes",
+ "fnv",
+ "futures-core",
+ "futures-sink",
+ "http",
+ "indexmap 2.14.2",
+ "slab",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "hash32"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3083,7 +3102,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-cli"
-version = "0.5.23"
+version = "0.5.24"
 dependencies = [
  "anyhow",
  "clap",
@@ -3102,7 +3121,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-core"
-version = "0.5.23"
+version = "0.5.24"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -3115,6 +3134,7 @@ dependencies = [
  "dashmap",
  "flate2",
  "futures-util",
+ "h2",
  "hex",
  "http",
  "ipnet",
@@ -3153,7 +3173,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-ffi"
-version = "0.5.23"
+version = "0.5.24"
 dependencies = [
  "base64 0.22.1",
  "jni",
@@ -4310,7 +4330,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-app"
-version = "0.5.23"
+version = "0.5.24"
 dependencies = [
  "anstyle",
  "anyhow",
@@ -4667,6 +4687,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "libc",
  "pin-project-lite",
  "tokio",
 ]

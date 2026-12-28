@@ -23,6 +23,7 @@ object NodeEditorSupport {
         "hysteria2" to "Hy2",
         "tuic" to "TUIC",
         "anytls" to "AnyTLS",
+        "naive" to "Naive",
         "socks5" to "SOCKS5",
         "http" to "HTTP",
     )
@@ -66,6 +67,12 @@ object NodeEditorSupport {
         val tuicUdpRelayMode: String = "native",
         val tuicCongestion: String = "bbr",
         val tuicZeroRtt: Boolean = false,
+        val naiveProtocol: String = "https",
+        val naivePadding: Boolean = true,
+        val naiveUdpOverTcp: Boolean = false,
+        val naiveUotVersion: Int = 1,
+        val naiveConcurrencyText: String = "1",
+        val naiveCongestion: String = "bbr",
         val transportNet: String = "tcp",
         val wsPath: String = "/ws",
         val wsHost: String = "",
@@ -87,6 +94,7 @@ object NodeEditorSupport {
             when (it) {
                 "socks" -> "socks5"
                 "hy2" -> "hysteria2"
+                "naiveproxy" -> "naive"
                 else -> it
             }
         }
@@ -264,10 +272,34 @@ object NodeEditorSupport {
             initialRealityEnabled -> true
             existingRawObj?.has("tls") == true -> existingRawObj.optBoolean("tls", existingNode?.tls ?: true)
             existingNode != null -> existingNode.tls
-            else -> selectedProto in setOf("vless", "trojan", "anytls", "hysteria2", "tuic")
+            else -> selectedProto in setOf("vless", "trojan", "anytls", "naive", "hysteria2", "tuic")
         }
 
+        val initialNaiveProto = existingRawObj?.optString("protocol", existingNode?.naiveProtocol ?: "https")
+            ?.trim()?.lowercase(Locale.ROOT)?.ifEmpty { "https" }
+            ?: "https"
+        val initialNaivePadding = if (existingRawObj?.has("padding") == true && !existingRawObj.isNull("padding")) {
+            existingRawObj.optBoolean("padding", true)
+        } else {
+            existingNode?.naivePadding ?: true
+        }
+        val initialNaiveUot = when {
+            existingRawObj?.has("udp-over-tcp") == true && !existingRawObj.isNull("udp-over-tcp") -> existingRawObj.optBoolean("udp-over-tcp", false)
+            existingRawObj?.has("uot") == true && !existingRawObj.isNull("uot") -> existingRawObj.optBoolean("uot", false)
+            else -> existingNode?.naiveUdpOverTcp ?: false
+        }
+        val initialNaiveUotVer = when {
+            existingRawObj?.has("udp-over-tcp-version") == true && !existingRawObj.isNull("udp-over-tcp-version") -> existingRawObj.optInt("udp-over-tcp-version", 1)
+            existingRawObj?.has("uot-version") == true && !existingRawObj.isNull("uot-version") -> existingRawObj.optInt("uot-version", 1)
+            else -> existingNode?.naiveUotVersion ?: 1
+        }.let { if (it == 2) 2 else 1 }
+        val initialNaiveConcurrency = existingRawObj?.optInt("insecure-concurrency", existingNode?.naiveConcurrency ?: 1)
+            ?.coerceIn(1, 16) ?: 1
+        val initialNaiveCongestion = existingRawObj?.optString("congestion-controller", existingNode?.congestionController ?: "bbr")
+            ?.takeIf { it.isNotBlank() && it != "null" } ?: "bbr"
+
         val initialUdp = when {
+            selectedProto == "naive" -> (existingRawObj?.optBoolean("udp", existingNode?.udp ?: false) ?: false) && initialNaiveUot
             existingRawObj?.has("udp") == true -> existingRawObj.optBoolean("udp", existingNode?.udp ?: (selectedProto != "http"))
             existingNode != null -> existingNode.udp
             else -> selectedProto != "http"
@@ -296,6 +328,12 @@ object NodeEditorSupport {
             tuicUdpRelayMode = existingNode?.udpRelayMode?.ifBlank { "native" } ?: "native",
             tuicCongestion = existingNode?.congestionController?.ifBlank { "bbr" } ?: "bbr",
             tuicZeroRtt = extractTuicReduceRtt(existingNode, existingRawObj),
+            naiveProtocol = initialNaiveProto,
+            naivePadding = initialNaivePadding,
+            naiveUdpOverTcp = initialNaiveUot,
+            naiveUotVersion = initialNaiveUotVer,
+            naiveConcurrencyText = initialNaiveConcurrency.toString(),
+            naiveCongestion = initialNaiveCongestion,
             transportNet = initialTransportNet,
             wsPath = hydratedWsPath,
             wsHost = hydratedWsHost,
@@ -367,7 +405,7 @@ object NodeEditorSupport {
             (draft.selectedProto == "vless" && !draft.vlessReality && draft.vlessFlow.isBlank()) ||
                 draft.selectedProto == "vmess" ||
                 draft.selectedProto == "trojan"
-        val isAuthOptional = draft.selectedProto == "socks5" || draft.selectedProto == "http"
+        val isAuthOptional = draft.selectedProto == "socks5" || draft.selectedProto == "http" || draft.selectedProto == "naive"
 
         val cleanName = draft.name.trim()
         val cleanHost = draft.server.trim()
@@ -431,10 +469,10 @@ object NodeEditorSupport {
             put("name", cleanName)
             put("server", cleanHost)
             put("port", port)
-            if (draft.selectedProto != "http") {
-                put("udp", draft.udpEnabled)
-            } else {
-                remove("udp")
+            when (draft.selectedProto) {
+                "http" -> remove("udp")
+                "naive" -> put("udp", draft.naiveUdpOverTcp)
+                else -> put("udp", draft.udpEnabled)
             }
 
             val applyAlpn = {
@@ -685,6 +723,58 @@ object NodeEditorSupport {
                     }
                     put("skip-cert-verify", draft.skipCertVerify)
                     applyAlpn()
+                }
+                "naive" -> {
+                    val np = draft.naiveProtocol.trim().lowercase(Locale.ROOT).let {
+                        when (it) {
+                            "quic", "h3" -> "quic"
+                            "http", "h1" -> "http"
+                            else -> "https"
+                        }
+                    }
+                    put("protocol", np)
+                    if (draft.username.trim().isNotEmpty()) {
+                        put("username", draft.username.trim())
+                    } else {
+                        remove("username")
+                    }
+                    val hadSavedPassword = existingRawObj?.optString("password", "")?.isNotEmpty() == true ||
+                        (existingRawObj == null && draft.username.trim().isNotEmpty())
+                    if (cleanSec.isNotEmpty()) {
+                        put("password", cleanSec)
+                    } else if (canPreserveSourceSecrets && hadSavedPassword) {
+                        put("password", REDACTED_SECRET)
+                    } else {
+                        remove("password")
+                    }
+                    if (draft.sni.trim().isNotEmpty() && np != "http") {
+                        put("sni", draft.sni.trim())
+                        remove("servername")
+                    } else if (np == "http" || draft.sni.trim().isEmpty()) {
+                        remove("sni")
+                        remove("servername")
+                    }
+                    put("skip-cert-verify", if (np == "http") false else draft.skipCertVerify)
+                    put("padding", draft.naivePadding)
+                    val conc = draft.naiveConcurrencyText.trim().toIntOrNull()?.coerceIn(1, 16) ?: 1
+                    put("insecure-concurrency", conc)
+                    remove("insecure_concurrency")
+                    if (np == "quic") {
+                        put("congestion-controller", draft.naiveCongestion.trim().ifEmpty { "bbr" })
+                    } else {
+                        remove("congestion-controller")
+                    }
+                    put("udp", draft.naiveUdpOverTcp)
+                    put("udp-over-tcp", draft.naiveUdpOverTcp)
+                    remove("uot")
+                    put("udp-over-tcp-version", if (draft.naiveUotVersion == 2) 2 else 1)
+                    remove("uot-version")
+                    remove("tls")
+                    if (np == "http") {
+                        remove("alpn")
+                    } else {
+                        applyAlpn()
+                    }
                 }
                 "socks5", "http" -> {
                     if (draft.username.trim().isNotEmpty()) {

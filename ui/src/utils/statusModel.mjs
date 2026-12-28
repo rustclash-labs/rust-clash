@@ -483,6 +483,7 @@ const PROTOCOL_DISPLAY_NAMES = {
   trojan: "Trojan (不兼容传输)",
   http: "HTTP",
   socks5: "SOCKS5",
+  naive: "Naive",
 };
 
 /**

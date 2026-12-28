@@ -1533,9 +1533,18 @@ pub(super) fn validate_raw_yaml_proxy_mapping(
                 }
             }
         }
+        "naive" => {
+            for unsupported_key in ["ws-opts", "grpc-opts", "reality-opts", "smux"] {
+                if yaml_has_non_null_key(pmap, unsupported_key) {
+                    return Err(fail(format!(
+                        "NaiveProxy proxy '{name}' includes unsupported option '{unsupported_key}'"
+                    )));
+                }
+            }
+        }
         other => {
             return Err(fail(format!(
-                "proxy '{name}' uses unsupported protocol type '{other}' (supported: ss, vmess, vless, trojan, hysteria2, tuic, anytls, socks5, http)"
+                "proxy '{name}' uses unsupported protocol type '{other}' (supported: ss, vmess, vless, trojan, hysteria2, tuic, anytls, naive, socks5, http)"
             )));
         }
     }

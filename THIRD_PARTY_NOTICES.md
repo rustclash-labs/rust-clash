@@ -47,7 +47,7 @@ Direct and transitive Rust crates compiled into `proxy-core`, `proxy-ffi`, `prox
 
 | Component Group | Representative Crates | License(s) |
 |---|---|---|
-| Async Runtime & HTTP/WS | `tokio`, `tokio-util`, `hyper`, `axum`, `tower`, `tokio-tungstenite` | `MIT` |
+| Async Runtime & HTTP/WS | `tokio`, `tokio-util`, `h2`, `hyper`, `axum`, `tower`, `tokio-tungstenite` | `MIT` |
 | TLS, AEAD & Post-Quantum Crypto | `rustls`, `tokio-rustls`, `aws-lc-rs`, `aws-lc-sys`, `chacha20poly1305`, `aes-gcm`, `x25519-dalek`, `ml-kem`, `blake3`, `sha2`, `md-5` | `MIT`, `Apache-2.0`, `ISC`, `BSD-3-Clause`, `CC0-1.0` |
 | Mozilla Root CA Store | `webpki-roots` | `CDLA-Permissive-2.0` |
 | Userspace TCP/IP Stack | `smoltcp` | `0BSD` |

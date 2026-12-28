@@ -7,6 +7,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use crate::outbound::quic_common::{encode_quic_varint, read_quic_varint};
 
 pub const H3_STREAM_TYPE_CONTROL: u64 = 0x00;
+pub const H3_FRAME_DATA: u64 = 0x00;
 pub const H3_FRAME_HEADERS: u64 = 0x01;
 pub const H3_FRAME_SETTINGS: u64 = 0x04;
 pub const HY2_FRAME_TCP_REQUEST: u64 = 0x401;
@@ -358,13 +359,13 @@ fn decode_qpack_str(data: &[u8], prefix_bits: u8) -> io::Result<(String, usize)>
     Ok((text, end))
 }
 
-fn encode_qpack_literal_header(name_lower: &str, value: &str, out: &mut BytesMut) {
+pub(crate) fn encode_qpack_literal_header(name_lower: &str, value: &str, out: &mut BytesMut) {
     // 001 N(0) H(0) NameLen(3+)
     encode_qpack_raw_str(name_lower.as_bytes(), 3, 0x20, out);
     encode_qpack_raw_str(value.as_bytes(), 7, 0x00, out);
 }
 
-fn encode_qpack_static_name_ref(static_idx: usize, value: &str, out: &mut BytesMut) {
+pub(crate) fn encode_qpack_static_name_ref(static_idx: usize, value: &str, out: &mut BytesMut) {
     // 01 N(0) T(1=static -> 0x10) Index(4+)
     encode_qpack_int(static_idx, 4, 0x50, out);
     encode_qpack_raw_str(value.as_bytes(), 7, 0x00, out);

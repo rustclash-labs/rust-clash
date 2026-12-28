@@ -46,6 +46,9 @@
                 <data android:scheme="vless" />
                 <data android:scheme="vmess" />
                 <data android:scheme="anytls" />
+                <data android:scheme="naive+https" />
+                <data android:scheme="naive+quic" />
+                <data android:scheme="naive+http" />
                 <data android:scheme="trojan" />
                 <data android:scheme="hysteria2" />
                 <data android:scheme="hy2" />

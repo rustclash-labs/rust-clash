@@ -399,7 +399,7 @@ fun ProtocolBadge(
         upper.contains("VLESS") -> extColors.emeraldContainer.copy(alpha = 0.72f) to extColors.onEmeraldContainer
         upper.contains("HY2") || upper.contains("TUIC") || upper.contains("HYSTERIA") ->
             extColors.violetContainer to extColors.onVioletContainer
-        upper.contains("TROJAN") || upper.contains("ANYTLS") ->
+        upper.contains("TROJAN") || upper.contains("ANYTLS") || upper.contains("NAIVE") ->
             extColors.skyContainer to extColors.onSkyContainer
         upper.contains("VMESS") || upper.startsWith("SS") ->
             extColors.amberContainer.copy(alpha = 0.78f) to extColors.onAmberContainer

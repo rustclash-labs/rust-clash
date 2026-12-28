@@ -130,6 +130,7 @@ export function protocolBadgeVariant(proto: string): string {
   }
   if (
     lower.includes("anytls") ||
+    lower.includes("naive") ||
     lower.includes("trojan") ||
     lower.includes("hy") ||
     lower.includes("tuic")
@@ -160,6 +161,9 @@ export function prettyProtocolLabel(rawType: string): string {
   if (lower === "ss" || lower === "shadowsocks") return "SS";
   if (lower === "shadowsocks-2022") return "SS-2022";
   if (lower === "anytls" || lower === "anytls-v2") return "AnyTLS";
+  if (lower === "naive" || lower === "naiveproxy") return "Naive";
+  if (lower === "naive+quic") return "Naive·QUIC";
+  if (lower === "naive+http") return "Naive·HTTP";
   if (lower === "vmess") return "VMess";
   if (lower === "vmess+ws") return "VMess·WS";
   if (lower === "hysteria2" || lower === "hy2") return "Hysteria2";
@@ -202,6 +206,12 @@ export function nodeProtocolBadge(
       return isWs ? "Trojan·WS" : "Trojan";
     case "anytls":
       return "AnyTLS";
+    case "naive": {
+      const p = (node.protocol ?? "https").toLowerCase();
+      if (p === "quic" || p === "h3") return "Naive·QUIC";
+      if (p === "http" || p === "h1") return "Naive·HTTP";
+      return "Naive";
+    }
     case "ss":
       return node.cipher.startsWith("2022-") ? "SS-2022" : "SS";
     case "socks5":

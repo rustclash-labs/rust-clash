@@ -69,7 +69,7 @@ A stable, low-power, lightweight pure-Rust proxy core and userspace TUN client f
 
 - **Stable, low-power 100% pure-Rust core & `smoltcp 0.14` userspace TUN** — zero Go or C/C++ proxy sidecars, event-driven `0 Hz` idle wakeups, and mobile battery/memory tuning (`32 KiB` per-flow mobile TUN socket buffers, `TCP_KEEPIDLE = 180s` outbound keepalive cutting idle cellular/Wi-Fi radio wakeups by 4×, and `PowerManager.isPowerSaveMode` wired directly into engine low-power mode). Desktop pure-Rust CLI/core runs at `~10–25 MiB` RSS (`0%` idle CPU); full Android app (JVM + Jetpack Compose + Rust `.so`) holds `63.6–84.9 MB` private `RssAnon` across multi-hour soaks.
 - **One core across Android, Windows, macOS, and Linux** — native Jetpack Compose Android app, Tauri 2 desktop app, headless CLI, and embedded Web UI.
-- **Mainstream outbound protocols** — 100% pure-Rust **VLESS** (`REALITY` + `xtls-rprx-vision` and Post-Quantum `mlkem768x25519plus` 0-RTT/1-RTT), **VMess AEAD**, **Hysteria2** (with Salamander obfuscation & port hopping), **TUIC v5**, **Trojan**, **AnyTLS v2**, **Shadowsocks (AEAD / 2022)**, and **SOCKS5 / HTTP(S)**.
+- **Mainstream outbound protocols** — 100% pure-Rust **VLESS** (`REALITY` + `xtls-rprx-vision` and Post-Quantum `mlkem768x25519plus` 0-RTT/1-RTT), **VMess AEAD**, **Hysteria2** (with Salamander obfuscation & port hopping), **TUIC v5**, **Trojan**, **AnyTLS v2**, **NaiveProxy** (`HTTPS / HTTP/2`, `QUIC / HTTP/3`, and `HTTP/1.1` with Variant1 bidirectional padding, UoT v1/v2, custom CA & ECH), **Shadowsocks (AEAD / 2022)**, and **SOCKS5 / HTTP(S)**.
 - **Fail-closed subscription compatibility & 2-phase atomic updates** — every import/refresh returns a structured `CompatibilityReport` (skipped protocols, emptied groups, pruned `mrs`/`file` rule-providers, downgraded `relay`/`smart` groups). Emptied groups fail closed to `["REJECT"]` with zero silent cross-region backfill, opt-in **Strict Compatibility Mode (`strict_compat`)** rejects degraded configs outright, and `Prepare → Activate → Commit` transactions roll back automatically on any validation or activation failure.
 - **Multi-transport Split-DNS** — `Fake-IP` and Real-IP modes over `UDP`, `TCP`, `DoT`, and multiplexed `HTTP/2 DoH` with hedged failover and `Smart CN` routing.
 - **Glass-box diagnostics & `Clippy for Clash` security audit** — plain-language Site Connectivity Doctor, `DNS → Tunnel → TLS → HTTP TTFB` waterfall probes, real UDP relay verification, static security linter (`0–100` score), and zero-battery passive network health monitoring.
@@ -78,7 +78,7 @@ A stable, low-power, lightweight pure-Rust proxy core and userspace TUN client f
 
 ## Download
 
-Get the latest build from [`v0.5.23` Latest Release](https://github.com/rustclash-labs/rust-clash/releases/latest) (all artifacts ship with `SHA256SUMS.txt`).
+Get the latest build from [`v0.5.24` Latest Release](https://github.com/rustclash-labs/rust-clash/releases/latest) (all artifacts ship with `SHA256SUMS.txt`).
 
 | Platform | Maturity | Packages | Notes |
 | --- | --- | --- | --- |

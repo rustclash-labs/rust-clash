@@ -514,6 +514,97 @@ pub fn extract_dns_display_answers(buf: &[u8]) -> Result<Vec<(String, String)>> 
     Ok(out)
 }
 
+/// Extract RFC 9460 HTTPS RR (`TYPE 65`) `ech` (`SvcParamKey = 5`) config lists and minimum TTL
+/// from a raw DNS response packet. AliasMode records (`priority == 0`) are skipped.
+pub fn parse_https_ech_configs(dns_response: &[u8]) -> Result<(Vec<Vec<u8>>, Option<u32>)> {
+    if dns_response.len() < 12 {
+        return Err(ProxyError::Dns("short DNS response".into()));
+    }
+    if (dns_response[2] & 0x80) == 0 {
+        return Err(ProxyError::Dns(
+            "DNS packet is not a response (QR=0)".into(),
+        ));
+    }
+    let qdcount = u16::from_be_bytes([dns_response[4], dns_response[5]]) as usize;
+    let ancount = u16::from_be_bytes([dns_response[6], dns_response[7]]) as usize;
+    let mut pos = 12usize;
+    for _ in 0..qdcount {
+        let (_, next) = decode_domain_name(dns_response, pos)?;
+        if next + 4 > dns_response.len() {
+            return Err(ProxyError::Dns("truncated question in response".into()));
+        }
+        pos = next + 4;
+    }
+
+    let mut configs = Vec::new();
+    let mut min_ttl: Option<u32> = None;
+
+    for _ in 0..ancount {
+        let (_, next) = decode_domain_name(dns_response, pos)?;
+        if next + 10 > dns_response.len() {
+            return Err(ProxyError::Dns("truncated RR header in response".into()));
+        }
+        let rtype = u16::from_be_bytes([dns_response[next], dns_response[next + 1]]);
+        let rclass = u16::from_be_bytes([dns_response[next + 2], dns_response[next + 3]]);
+        let ttl = u32::from_be_bytes([
+            dns_response[next + 4],
+            dns_response[next + 5],
+            dns_response[next + 6],
+            dns_response[next + 7],
+        ]);
+        let rdlen = u16::from_be_bytes([dns_response[next + 8], dns_response[next + 9]]) as usize;
+        let rdata_start = next + 10;
+        let rdata_end = rdata_start
+            .checked_add(rdlen)
+            .ok_or_else(|| ProxyError::Dns("RR length overflow in response".into()))?;
+        if rdata_end > dns_response.len() {
+            return Err(ProxyError::Dns("truncated RR rdata in response".into()));
+        }
+
+        if rtype == QTYPE_HTTPS && rclass == QCLASS_IN && rdlen >= 3 {
+            let rdata = &dns_response[rdata_start..rdata_end];
+            let priority = u16::from_be_bytes([rdata[0], rdata[1]]);
+            if priority != 0 {
+                // TargetName is uncompressed wire-format domain name per RFC 9460 §2.2
+                let mut rpos = 2usize;
+                let mut target_ok = false;
+                while rpos < rdata.len() {
+                    let label_len = rdata[rpos] as usize;
+                    rpos += 1;
+                    if label_len == 0 {
+                        target_ok = true;
+                        break;
+                    }
+                    if label_len > 63 || rpos + label_len > rdata.len() {
+                        break;
+                    }
+                    rpos += label_len;
+                }
+                if target_ok {
+                    while rpos + 4 <= rdata.len() {
+                        let key = u16::from_be_bytes([rdata[rpos], rdata[rpos + 1]]);
+                        let val_len =
+                            u16::from_be_bytes([rdata[rpos + 2], rdata[rpos + 3]]) as usize;
+                        rpos += 4;
+                        if rpos + val_len > rdata.len() {
+                            break;
+                        }
+                        if key == 5 && val_len > 0 {
+                            configs.push(rdata[rpos..rpos + val_len].to_vec());
+                            min_ttl = Some(min_ttl.map_or(ttl, |cur| cur.min(ttl)));
+                        }
+                        rpos += val_len;
+                    }
+                }
+            }
+        }
+
+        pos = rdata_end;
+    }
+
+    Ok((configs, min_ttl))
+}
+
 /// Build a minimal `TC=1` (Truncated) UDP DNS response echoing `raw_query`'s question so stub
 /// resolvers cleanly retry over TCP `:53` when a DNS reply exceeds the UDP payload / MTU limit.
 pub fn build_truncated_dns_header(raw_query: &[u8], query: &DnsQueryPacket) -> Vec<u8> {
@@ -1066,5 +1157,55 @@ mod tests {
         complex.put_u32(0);
         complex.put_u16(0);
         assert_eq!(extract_edns0_udp_payload_size(&complex), 1100);
+    }
+
+    #[test]
+    fn parse_https_ech_configs_extracts_svcparam_5_and_skips_alias_mode() {
+        let mut resp = BytesMut::new();
+        resp.put_u16(0x4455); // ID
+        resp.put_u16(0x8180); // QR=1, RD=1, RA=1
+        resp.put_u16(1); // QDCOUNT
+        resp.put_u16(2); // ANCOUNT: 1 AliasMode (skip) + 1 ServiceMode (with ech)
+        resp.put_u16(0);
+        resp.put_u16(0);
+        encode_domain_name("proxy.example.com", &mut resp);
+        resp.put_u16(QTYPE_HTTPS);
+        resp.put_u16(QCLASS_IN);
+
+        // Answer 1: AliasMode priority=0 (must be skipped)
+        resp.put_u16(0xC00C);
+        resp.put_u16(QTYPE_HTTPS);
+        resp.put_u16(QCLASS_IN);
+        resp.put_u32(60);
+        let mut alias_rd = BytesMut::new();
+        alias_rd.put_u16(0);
+        encode_domain_name("alias.example.com", &mut alias_rd);
+        resp.put_u16(alias_rd.len() as u16);
+        resp.put_slice(&alias_rd);
+
+        // Answer 2: ServiceMode priority=1 with alpn (key=1) and ech (key=5)
+        let ech_bytes = [0x00u8, 0x45, 0xfe, 0x0d, 0x00, 0x41, 0xaa, 0xbb, 0xcc];
+        resp.put_u16(0xC00C);
+        resp.put_u16(QTYPE_HTTPS);
+        resp.put_u16(QCLASS_IN);
+        resp.put_u32(180);
+        let mut svc_rd = BytesMut::new();
+        svc_rd.put_u16(1); // priority
+        svc_rd.put_u8(0); // target = "."
+        // SvcParam key=1 (alpn="h2")
+        svc_rd.put_u16(1);
+        svc_rd.put_u16(3);
+        svc_rd.put_u8(2);
+        svc_rd.put_slice(b"h2");
+        // SvcParam key=5 (ech)
+        svc_rd.put_u16(5);
+        svc_rd.put_u16(ech_bytes.len() as u16);
+        svc_rd.put_slice(&ech_bytes);
+        resp.put_u16(svc_rd.len() as u16);
+        resp.put_slice(&svc_rd);
+
+        let (configs, ttl) = parse_https_ech_configs(&resp).expect("parse HTTPS RR");
+        assert_eq!(ttl, Some(180));
+        assert_eq!(configs, vec![ech_bytes.to_vec()]);
     }
 }

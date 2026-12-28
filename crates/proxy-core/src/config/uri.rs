@@ -215,6 +215,9 @@ fn apply_piece_edits(
 /// Canonical list of network endpoint, DNS transport, and proxy URL schemes shared across
 /// inline redaction, audit diffing, and MCP default-mode network metadata scrubbing.
 pub const ENDPOINT_URL_SCHEMES: &[&str] = &[
+    "naive+https://",
+    "naive+quic://",
+    "naive+http://",
     "https-proxy://",
     "http-proxy://",
     "hysteria2://",
@@ -284,6 +287,9 @@ pub fn contains_endpoint_url_scheme(s: &str) -> bool {
 }
 
 const INLINE_URI_SCHEMES: &[&str] = &[
+    "naive+https://",
+    "naive+quic://",
+    "naive+http://",
     "vless://",
     "vmess://",
     "anytls://",
@@ -364,7 +370,10 @@ const KV_REDACT_KEYS: &[&str] = &[
 fn is_opaque_proxy_scheme(scheme: &str) -> bool {
     matches!(
         scheme,
-        "ss://"
+        "naive+https://"
+            | "naive+quic://"
+            | "naive+http://"
+            | "ss://"
             | "ssr://"
             | "ssd://"
             | "vmess://"
@@ -415,6 +424,7 @@ fn is_shadowed_scheme_suffix(haystack_lower: &str, scheme: &str, match_start: us
     (scheme == "tls://" && prefix.ends_with("any"))
         || (scheme == "ss://"
             && (prefix.ends_with("vle") || prefix.ends_with("vme") || prefix.ends_with('w')))
+        || (matches!(scheme, "https://" | "http://" | "quic://") && prefix.ends_with("naive+"))
 }
 
 fn build_whatwg_ws_shadow(s: &str) -> (String, Vec<usize>) {
@@ -2159,6 +2169,22 @@ fn find_inline_uri_end(
             ) {
                 return abs_base + pos;
             }
+        } else if c == ',' && in_query && is_opaque_proxy && {
+            let after_comma = &rest[pos + 1..];
+            let seg_end = after_comma
+                .find(|ch: char| {
+                    ch.is_whitespace()
+                        || matches!(
+                            ch,
+                            '&' | '#' | '"' | '\'' | '`' | ')' | ']' | '}' | '>' | ',' | ';'
+                        )
+                })
+                .unwrap_or(after_comma.len());
+            let seg = &after_comma[..seg_end];
+            !seg.is_empty() && !seg.contains('=') && !seg.contains("://")
+        } {
+            pos += 1;
+            continue;
         } else if c.is_whitespace()
             || matches!(c, '"' | '\'' | '`' | ')' | ']' | '}' | '>' | ',' | ';')
         {
@@ -2598,11 +2624,29 @@ pub fn proxy_node_dedup_key(node: &ProxyNodeConfig) -> String {
             password.as_deref().unwrap_or("").trim(),
             tls
         ),
+        ProxyNodeConfig::Naive {
+            server,
+            port,
+            protocol,
+            username,
+            password,
+            padding,
+            ..
+        } => format!(
+            "naive|{}|{}|{}|{}|{}|{}",
+            protocol.trim().to_ascii_lowercase(),
+            server.trim().to_ascii_lowercase(),
+            port,
+            username.as_deref().unwrap_or("").trim(),
+            password.as_deref().unwrap_or("").trim(),
+            padding
+        ),
     }
 }
 
 /// Parse standard proxy share URIs (`ss://`, `vmess://`, `vless://`, `trojan://`, `hysteria2://`,
-/// `hy2://`, `tuic://`, `anytls://`, `socks5://`, `http-proxy://`) into a validated `ProxyNodeConfig`.
+/// `hy2://`, `tuic://`, `anytls://`, `naive+https://`, `naive+quic://`, `naive+http://`, `socks5://`, `http-proxy://`)
+/// into a validated `ProxyNodeConfig`.
 pub fn parse_proxy_uri(raw: &str) -> Result<ProxyNodeConfig> {
     let trimmed = trim_bom_and_controls(raw);
     if trimmed.is_empty() {
@@ -2634,6 +2678,12 @@ pub fn parse_proxy_uri(raw: &str) -> Result<ProxyNodeConfig> {
     } else if lower_prefix.starts_with("anytls://") {
         let normalized = format!("anytls://{}", &trimmed[9..]);
         parse_anytls_uri(&normalized)
+    } else if lower_prefix.starts_with("naive+https://") {
+        parse_naive_uri(&trimmed[14..], "https")
+    } else if lower_prefix.starts_with("naive+quic://") {
+        parse_naive_uri(&trimmed[13..], "quic")
+    } else if lower_prefix.starts_with("naive+http://") {
+        parse_naive_uri(&trimmed[13..], "http")
     } else if lower_prefix.starts_with("trojan://") {
         let normalized = format!("trojan://{}", &trimmed[9..]);
         parse_trojan_uri(&normalized)
@@ -2665,16 +2715,16 @@ pub fn parse_proxy_uri(raw: &str) -> Result<ProxyNodeConfig> {
             .collect();
         if safe_scheme.is_empty() {
             Err(ProxyError::Config(
-                "unsupported proxy URI scheme (expected ss://, vmess://, vless://, trojan://, hysteria2://, hy2://, tuic://, anytls://, socks5://, or http-proxy://)".into(),
+                "unsupported proxy URI scheme (expected ss://, vmess://, vless://, trojan://, hysteria2://, hy2://, tuic://, anytls://, naive+https://, naive+quic://, socks5://, or http-proxy://)".into(),
             ))
         } else {
             Err(ProxyError::Config(format!(
-                "unsupported proxy URI scheme '{safe_scheme}://' (expected ss://, vmess://, vless://, trojan://, hysteria2://, hy2://, tuic://, anytls://, socks5://, or http-proxy://)"
+                "unsupported proxy URI scheme '{safe_scheme}://' (expected ss://, vmess://, vless://, trojan://, hysteria2://, hy2://, tuic://, anytls://, naive+https://, naive+quic://, socks5://, or http-proxy://)"
             )))
         }
     } else {
         Err(ProxyError::Config(
-            "invalid proxy share link format (expected ss://, vmess://, vless://, trojan://, hysteria2://, hy2://, tuic://, anytls://, socks5://, or http-proxy://)".into(),
+            "invalid proxy share link format (expected ss://, vmess://, vless://, trojan://, hysteria2://, hy2://, tuic://, anytls://, naive+https://, naive+quic://, socks5://, or http-proxy://)".into(),
         ))
     }
 }
@@ -3449,6 +3499,103 @@ pub fn export_proxy_uri(node: &ProxyNodeConfig) -> String {
             }
             if *skip_cert_verify {
                 params.push("insecure=1".to_string());
+            }
+            let query = if params.is_empty() {
+                String::new()
+            } else {
+                format!("?{}", params.join("&"))
+            };
+            let host_port = format_uri_host_port(server, *port);
+            format!(
+                "{scheme}://{auth}{host_port}{query}#{}",
+                percent_encode_fragment(name)
+            )
+        }
+        ProxyNodeConfig::Naive {
+            name,
+            server,
+            port,
+            protocol,
+            username,
+            password,
+            sni,
+            skip_cert_verify,
+            alpn,
+            padding,
+            insecure_concurrency,
+            extra_headers,
+            congestion_controller,
+            udp,
+            udp_over_tcp,
+            udp_over_tcp_version,
+            ..
+        } => {
+            let p_lc = protocol.trim().to_ascii_lowercase();
+            let scheme = if p_lc == "quic" || p_lc == "h3" {
+                "naive+quic"
+            } else if p_lc == "http" || p_lc == "h1" {
+                "naive+http"
+            } else {
+                "naive+https"
+            };
+            let auth = match username.as_deref().filter(|u| !u.is_empty()) {
+                Some(u) => format!(
+                    "{}:{}@",
+                    percent_encode_component(u),
+                    percent_encode_component(password.as_deref().unwrap_or(""))
+                ),
+                None => match password.as_deref().filter(|p| !p.is_empty()) {
+                    Some(p) => format!(":{}@", percent_encode_component(p)),
+                    None => String::new(),
+                },
+            };
+            let mut params = Vec::new();
+            if !*padding {
+                params.push("padding=false".to_string());
+            }
+            if let Some(s) = sni.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                params.push(format!("sni={}", percent_encode_component(s)));
+            }
+            if *skip_cert_verify {
+                params.push("insecure=1".to_string());
+            }
+            if !alpn.is_empty() {
+                let joined = alpn
+                    .iter()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                if !joined.is_empty() {
+                    params.push(format!("alpn={}", percent_encode_component(&joined)));
+                }
+            }
+            if *udp && *udp_over_tcp {
+                params.push("udp=1".to_string());
+                params.push("uot=1".to_string());
+                if *udp_over_tcp_version == 2 {
+                    params.push("uot-version=2".to_string());
+                }
+            }
+            if let Some(c) = insecure_concurrency.filter(|c| *c > 1) {
+                params.push(format!("insecure-concurrency={c}"));
+            }
+            if let Some(cc) = congestion_controller
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                params.push(format!("cc={}", percent_encode_component(cc)));
+            }
+            if !extra_headers.is_empty() {
+                let mut pairs: Vec<(&String, &String)> = extra_headers.iter().collect();
+                pairs.sort_by_key(|(k, _)| k.as_str());
+                let crlf = pairs
+                    .into_iter()
+                    .map(|(k, v)| format!("{k}: {v}"))
+                    .collect::<Vec<_>>()
+                    .join("\r\n");
+                params.push(format!("extra-headers={}", percent_encode_component(&crlf)));
             }
             let query = if params.is_empty() {
                 String::new()
@@ -5108,6 +5255,173 @@ fn parse_http_proxy_uri(without_scheme: &str, tls: bool) -> Result<ProxyNodeConf
         sni,
         skip_cert_verify,
         headers: HashMap::new(),
+    })
+}
+
+fn parse_naive_uri(without_scheme: &str, default_protocol: &str) -> Result<ProxyNodeConfig> {
+    let (main_part, fragment) = without_scheme
+        .split_once('#')
+        .map(|(m, f)| (m, Some(percent_decode_str(f))))
+        .unwrap_or((without_scheme, None));
+    let (main_part, query) = main_part.split_once('?').unwrap_or((main_part, ""));
+    let main_part = main_part.trim_end_matches('/');
+
+    let mut sni = None;
+    let mut skip_cert_verify = false;
+    let mut padding = true;
+    let mut alpn = Vec::new();
+    let mut extra_headers = HashMap::new();
+    let mut insecure_concurrency = None;
+    let mut congestion_controller = None;
+    let mut udp_explicit: Option<bool> = None;
+    let mut udp_over_tcp = false;
+    let mut udp_over_tcp_version: u8 = 1;
+
+    for pair in query.split('&') {
+        if pair.trim().is_empty() {
+            continue;
+        }
+        let (k_raw, v_raw) = pair.split_once('=').unwrap_or((pair, ""));
+        let k = percent_decode_str(k_raw).trim().to_ascii_lowercase();
+        let v = percent_decode_str(v_raw);
+        let vt = v.trim();
+        match k.as_str() {
+            "sni" | "servername" | "peer" => {
+                if !vt.is_empty() {
+                    sni = Some(vt.to_string());
+                }
+            }
+            "insecure" | "allowinsecure" | "skip-cert-verify" => {
+                skip_cert_verify = matches!(vt.to_ascii_lowercase().as_str(), "1" | "true");
+            }
+            "padding" => {
+                padding = !matches!(vt.to_ascii_lowercase().as_str(), "0" | "false" | "no");
+            }
+            "alpn" => {
+                for item in vt.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    alpn.push(item.to_string());
+                }
+            }
+            "extra-headers" | "extra_headers" => {
+                for line in v.split(['\r', '\n']) {
+                    let lt = line.trim();
+                    if lt.is_empty() {
+                        continue;
+                    }
+                    if let Some((hk, hv)) = lt.split_once(':') {
+                        let hc = hk.trim();
+                        if !hc.is_empty() {
+                            extra_headers.insert(hc.to_string(), hv.trim().to_string());
+                        }
+                    }
+                }
+            }
+            "insecure-concurrency" | "insecure_concurrency" => {
+                if let Ok(n) = vt.parse::<usize>()
+                    && n > 0
+                {
+                    insecure_concurrency = Some(n);
+                }
+            }
+            "congestion-controller" | "congestion_controller" | "cc" => {
+                if !vt.is_empty() {
+                    congestion_controller = Some(vt.to_string());
+                }
+            }
+            "udp" => {
+                let low = vt.to_ascii_lowercase();
+                if matches!(low.as_str(), "1" | "true" | "yes") {
+                    udp_explicit = Some(true);
+                } else if matches!(low.as_str(), "0" | "false" | "no") {
+                    udp_explicit = Some(false);
+                }
+            }
+            "uot" | "udp-over-tcp" | "udp_over_tcp" => {
+                udp_over_tcp = matches!(vt.to_ascii_lowercase().as_str(), "1" | "true" | "yes");
+            }
+            "uot-version" | "uot_version" | "udp-over-tcp-version" | "udp_over_tcp_version" => {
+                let parsed = vt.parse::<u8>().map_err(|_| {
+                    ProxyError::Config(format!(
+                        "invalid uot-version '{vt}' in naive+{default_protocol}:// URI"
+                    ))
+                })?;
+                if !matches!(parsed, 1 | 2) {
+                    return Err(ProxyError::Config(format!(
+                        "unsupported uot-version {parsed} in naive+{default_protocol}:// URI (expected 1 or 2)"
+                    )));
+                }
+                udp_over_tcp_version = parsed;
+            }
+            _ => {}
+        }
+    }
+
+    let default_port = if default_protocol == "http" { 80 } else { 443 };
+    let (username, password, hostport) = if let Some((userinfo, hp)) = main_part.rsplit_once('@') {
+        let (u, p) = match userinfo.split_once(':') {
+            Some((u_enc, p_enc)) => (
+                Some(percent_decode_str(u_enc)).filter(|s| !s.is_empty()),
+                Some(percent_decode_str(p_enc)),
+            ),
+            None => (
+                Some(percent_decode_str(userinfo)).filter(|s| !s.is_empty()),
+                None,
+            ),
+        };
+        (u, p, hp)
+    } else {
+        (None, None, main_part)
+    };
+
+    let (server, port) = if hostport.starts_with('[') {
+        if hostport.ends_with(']') {
+            (hostport[1..hostport.len() - 1].to_string(), default_port)
+        } else {
+            split_host_port(hostport)?
+        }
+    } else if hostport.contains(':') && hostport.matches(':').count() == 1 {
+        split_host_port(hostport)?
+    } else {
+        (hostport.trim().to_string(), default_port)
+    };
+
+    if server.trim().is_empty() || port == 0 {
+        return Err(ProxyError::Config(format!(
+            "invalid host or port in naive+{default_protocol}:// URI"
+        )));
+    }
+    let udp = udp_explicit.unwrap_or(udp_over_tcp);
+    let prefix = match default_protocol {
+        "quic" => "Naive+QUIC",
+        "http" => "Naive+HTTP",
+        _ => "Naive",
+    };
+    let name = fragment
+        .map(|f| f.trim().to_string())
+        .filter(|f| !f.is_empty())
+        .unwrap_or_else(|| format!("{prefix}-{server}:{port}"));
+
+    Ok(ProxyNodeConfig::Naive {
+        name,
+        server,
+        port,
+        protocol: default_protocol.to_string(),
+        username,
+        password,
+        sni,
+        skip_cert_verify,
+        ca: None,
+        alpn,
+        ech_opts: None,
+        padding,
+        insecure_concurrency,
+        idle_timeout: None,
+        tunnel_timeout: None,
+        extra_headers,
+        congestion_controller,
+        udp,
+        udp_over_tcp,
+        udp_over_tcp_version,
     })
 }
 
@@ -7397,5 +7711,89 @@ socks5://127.0.0.1:1080#Local-Socks\n";
             }
             other => panic!("unexpected variant: {other:?}"),
         }
+    }
+
+    #[test]
+    fn naive_proxy_uri_roundtrip_and_redaction_suffix_shadow_safety() {
+        let https_uri = "naive+https://alice:super-secret-pass@edge.example.com:8443?padding=false&sni=cdn.example.com&insecure=1&alpn=h2,http/1.1&uot=1&uot-version=2&insecure-concurrency=3&extra-headers=X-Auth%3A%20tok-999%0D%0AX-Foo%3A%20bar#HK%20Naive";
+        let node = parse_proxy_uri(https_uri).expect("parse naive+https URI");
+        assert_eq!(node.name(), "HK Naive");
+        assert_eq!(node.protocol_label(), "Naive");
+        match &node {
+            ProxyNodeConfig::Naive {
+                server,
+                port,
+                protocol,
+                username,
+                password,
+                sni,
+                skip_cert_verify,
+                alpn,
+                padding,
+                insecure_concurrency,
+                extra_headers,
+                udp,
+                udp_over_tcp,
+                udp_over_tcp_version,
+                ..
+            } => {
+                assert_eq!(server, "edge.example.com");
+                assert_eq!(*port, 8443);
+                assert_eq!(protocol, "https");
+                assert_eq!(username.as_deref(), Some("alice"));
+                assert_eq!(password.as_deref(), Some("super-secret-pass"));
+                assert_eq!(sni.as_deref(), Some("cdn.example.com"));
+                assert!(*skip_cert_verify);
+                assert_eq!(alpn, &vec!["h2".to_string(), "http/1.1".to_string()]);
+                assert!(!*padding);
+                assert_eq!(*insecure_concurrency, Some(3));
+                assert_eq!(
+                    extra_headers.get("X-Auth").map(String::as_str),
+                    Some("tok-999")
+                );
+                assert_eq!(extra_headers.get("X-Foo").map(String::as_str), Some("bar"));
+                assert!(*udp && *udp_over_tcp);
+                assert_eq!(*udp_over_tcp_version, 2);
+            }
+            other => panic!("expected Naive variant, got {other:?}"),
+        }
+        let exported = export_proxy_uri(&node);
+        assert!(exported.starts_with("naive+https://"));
+        let reparsed = parse_proxy_uri(&exported).expect("reparse exported naive+https URI");
+        assert_eq!(proxy_node_dedup_key(&node), proxy_node_dedup_key(&reparsed));
+
+        // Default port handling & naive+quic / naive+http
+        let quic = parse_proxy_uri("naive+quic://bob:qpass@quic.example.com#SG-Q")
+            .expect("parse naive+quic default port");
+        assert_eq!(quic.server_port(), ("quic.example.com", 443));
+        assert_eq!(quic.protocol_label(), "Naive+QUIC");
+        let http = parse_proxy_uri("naive+http://plain.example.com#Plain")
+            .expect("parse naive+http default port");
+        assert_eq!(http.server_port(), ("plain.example.com", 80));
+        assert_eq!(http.protocol_label(), "Naive+HTTP");
+
+        // Suffix-shadow safety: redacting naive+https:// / naive+quic:// / naive+http:// MUST NOT
+        // let https:// / quic:// / http:// match inside the scheme and leak secrets!
+        let sample = format!(
+            "nodes: {https_uri} | naive+quic://bob:quic-secret@q.example.com:443#q | naive+http://u:hpass@h.example.com:8080#h"
+        );
+        let redacted = redact_sensitive_text(&sample);
+        assert!(
+            !redacted.contains("super-secret-pass"),
+            "leaked https pass: {redacted}"
+        );
+        assert!(
+            !redacted.contains("quic-secret"),
+            "leaked quic pass: {redacted}"
+        );
+        assert!(!redacted.contains("hpass"), "leaked http pass: {redacted}");
+        assert!(
+            !redacted.contains("tok-999"),
+            "leaked header secret: {redacted}"
+        );
+        assert!(
+            redacted.contains("naive+https://") && !redacted.contains("naive+***"),
+            "naive+https scheme prefix should stay intact: {redacted}"
+        );
     }
 }

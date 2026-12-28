@@ -523,7 +523,7 @@ fn detect_non_proxy_payload_error(text: &str) -> Option<ProxyError> {
                 || obj.contains_key("routing"))
         {
             return Some(ProxyError::Config(
-                "detected Sing-box / V2Ray JSON config; RustClash expects Clash / Mihomo YAML or share links (ss://, vless://, trojan://, anytls://, socks5://, http://)".into(),
+                "detected Sing-box / V2Ray JSON config; RustClash expects Clash / Mihomo YAML or share links (ss://, vless://, trojan://, anytls://, naive+https://, socks5://, http://)".into(),
             ));
         }
     }
@@ -700,7 +700,7 @@ fn classify_import_input_bounded(raw: &str, depth: usize) -> Result<(ImportInput
     }
 
     Err(ProxyError::Config(
-        "unrecognized import format: expected ss://, vless://, trojan://, anytls://, socks5://, or http-proxy:// share link(s), Base64 URI list, Clash YAML, or https:// subscription URL"
+        "unrecognized import format: expected ss://, vless://, trojan://, anytls://, naive+https://, naive+quic://, socks5://, or http-proxy:// share link(s), Base64 URI list, Clash YAML, or https:// subscription URL"
             .into(),
     ))
 }
@@ -935,7 +935,7 @@ fn build_synthesized_config_from_nodes(mut nodes: Vec<ProxyNodeConfig>) -> Resul
     Ok(cfg)
 }
 
-/// Synthesize a complete, validated `ClashConfig` from `ss://`, `vless://`, `trojan://`, `anytls://`,
+/// Synthesize a complete, validated `ClashConfig` from `ss://`, `vless://`, `trojan://`, `anytls://`, `naive+https://`,
 /// `socks5://`, or `http-proxy://` share URIs (strict mode).
 pub fn synthesize_config_from_uris(uris_payload: &str) -> Result<ClashConfig> {
     let nodes: Vec<ProxyNodeConfig> = parse_subscription_uris(uris_payload)?;

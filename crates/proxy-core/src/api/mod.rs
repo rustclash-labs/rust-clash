@@ -1993,6 +1993,32 @@ fn summarize_node_redacted(node: &ProxyNodeConfig) -> serde_json::Value {
             "tls": tls,
             "udp": false,
         }),
+        ProxyNodeConfig::Naive {
+            name,
+            server,
+            port,
+            protocol,
+            padding,
+            udp,
+            udp_over_tcp,
+            udp_over_tcp_version,
+            ..
+        } => {
+            let is_http = protocol.trim().eq_ignore_ascii_case("http")
+                || protocol.trim().eq_ignore_ascii_case("h1");
+            serde_json::json!({
+                "name": name,
+                "type": "naive",
+                "server": server,
+                "port": port,
+                "protocol": protocol,
+                "padding": padding,
+                "tls": !is_http,
+                "udp": *udp && *udp_over_tcp,
+                "udp-over-tcp": udp_over_tcp,
+                "udp-over-tcp-version": udp_over_tcp_version,
+            })
+        }
     }
 }
 
@@ -4512,6 +4538,23 @@ async fn get_diagnostics_export_api(State(engine): State<Arc<ProxyEngine>>) -> i
                     known_secrets.push(pass.clone());
                 }
                 for v in headers.values() {
+                    if !v.is_empty() && v != REDACTED_SECRET {
+                        known_secrets.push(v.clone());
+                    }
+                }
+            }
+            ProxyNodeConfig::Naive {
+                password,
+                extra_headers,
+                ..
+            } => {
+                if let Some(pass) = password
+                    && !pass.is_empty()
+                    && pass != REDACTED_SECRET
+                {
+                    known_secrets.push(pass.clone());
+                }
+                for v in extra_headers.values() {
                     if !v.is_empty() && v != REDACTED_SECRET {
                         known_secrets.push(v.clone());
                     }

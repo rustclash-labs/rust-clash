@@ -1282,6 +1282,68 @@ fn validate_single_proxy_node(p: &ProxyNodeConfig) -> Result<()> {
                 )));
             }
         }
+        ProxyNodeConfig::Naive {
+            protocol,
+            password,
+            ca,
+            ech_opts,
+            extra_headers,
+            congestion_controller,
+            udp_over_tcp_version,
+            ..
+        } => {
+            let proto =
+                crate::outbound::naive::NaiveProtocol::parse_opt(Some(protocol.as_str()))
+                    .map_err(|e| ProxyError::Config(format!("NaiveProxy proxy '{name}': {e}")))?;
+            if password.as_deref() == Some(REDACTED_SECRET) {
+                return Err(ProxyError::Config(format!(
+                    "NaiveProxy proxy '{name}' password cannot remain redacted"
+                )));
+            }
+            if extra_headers.values().any(|v| v == REDACTED_SECRET) {
+                return Err(ProxyError::Config(format!(
+                    "NaiveProxy proxy '{name}' extra-headers cannot remain redacted"
+                )));
+            }
+            if !matches!(*udp_over_tcp_version, 1 | 2) {
+                return Err(ProxyError::Config(format!(
+                    "NaiveProxy proxy '{name}' unsupported udp-over-tcp-version {udp_over_tcp_version} (expected 1 or 2)"
+                )));
+            }
+            if let Some(pem) = ca.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                crate::crypto::tls::parse_pem_certificates(pem)
+                    .map_err(|e| ProxyError::Config(format!("NaiveProxy proxy '{name}': {e}")))?;
+            }
+            if let Some(ech) = ech_opts
+                && ech.enable
+            {
+                if proto == crate::outbound::naive::NaiveProtocol::Http {
+                    return Err(ProxyError::Config(format!(
+                        "NaiveProxy proxy '{name}' ECH is only supported for https and quic protocols"
+                    )));
+                }
+                if let Some(cfg_b64) = ech
+                    .config
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let raw =
+                        crate::config::uri::decode_b64_flexible(cfg_b64).ok_or_else(|| {
+                            ProxyError::Config(format!(
+                                "NaiveProxy proxy '{name}' invalid base64 in ech-opts.config"
+                            ))
+                        })?;
+                    crate::crypto::tls::validate_ech_config_list(&raw).map_err(|e| {
+                        ProxyError::Config(format!("NaiveProxy proxy '{name}': {e}"))
+                    })?;
+                }
+            }
+            crate::outbound::quic_common::QuicCongestionControl::parse_opt(
+                congestion_controller.as_deref(),
+            )
+            .map_err(|e| ProxyError::Config(format!("NaiveProxy proxy '{name}': {e}")))?;
+        }
     }
     Ok(())
 }
@@ -1444,6 +1506,12 @@ fn normalize_proxy_yaml_item(item: &mut YamlValue) {
         "congestion_controller",
         "congestion-control",
         "congestion_control",
+        "quic-congestion-controller",
+        "quic_congestion_controller",
+        "protocol",
+        "ca",
+        "ca-str",
+        "ca_str",
         "public-key",
         "short-id",
         "spider-x",
@@ -1472,6 +1540,7 @@ fn normalize_proxy_yaml_item(item: &mut YamlValue) {
             "shadowsocks" => "ss",
             "socks" => "socks5",
             "hy2" => "hysteria2",
+            "naiveproxy" => "naive",
             "https" => {
                 force_tls_default = true;
                 "http"
@@ -1652,6 +1721,80 @@ fn normalize_proxy_yaml_item(item: &mut YamlValue) {
                     YamlValue::Number((secs.saturating_mul(1000)).into());
             }
         }
+    } else if proto_lc == "naive" {
+        for (alias_k, canon_k) in [
+            ("ca-str", "ca"),
+            ("ca_str", "ca"),
+            ("extra_headers", "extra-headers"),
+            ("insecure_concurrency", "insecure-concurrency"),
+            ("idle_timeout", "idle-timeout"),
+            ("tunnel_timeout", "tunnel-timeout"),
+            ("udp_over_tcp", "udp-over-tcp"),
+            ("uot", "udp-over-tcp"),
+            ("udp_over_tcp_version", "udp-over-tcp-version"),
+            ("uot-version", "udp-over-tcp-version"),
+            ("uot_version", "udp-over-tcp-version"),
+            ("ech_opts", "ech-opts"),
+            ("congestion_controller", "congestion-controller"),
+            ("congestion-control", "congestion-controller"),
+            ("congestion_control", "congestion-controller"),
+            ("quic-congestion-controller", "congestion-controller"),
+            ("quic_congestion_controller", "congestion-controller"),
+        ] {
+            if let Some(av) = pmap.remove(alias_k)
+                && !pmap.contains_key(canon_k)
+            {
+                pmap.insert(yaml_key(canon_k), av);
+            }
+        }
+        if let Some(eh_val) = pmap.get_mut("extra-headers") {
+            match eh_val {
+                YamlValue::String(raw) => {
+                    let mut hmap = YamlMap::new();
+                    for line in raw.split(['\r', '\n']) {
+                        let line = line.trim();
+                        if line.is_empty() {
+                            continue;
+                        }
+                        if let Some((k, v)) = line.split_once(':') {
+                            let kc = k.trim();
+                            if !kc.is_empty() {
+                                hmap.insert(yaml_key(kc), YamlValue::String(v.trim().to_string()));
+                            }
+                        }
+                    }
+                    *eh_val = YamlValue::Object(hmap);
+                }
+                YamlValue::Object(hmap) => {
+                    strip_null_entries(hmap);
+                    for (_, hv) in hmap.iter_mut() {
+                        if let YamlValue::Array(seq) = hv
+                            && let Some(first) = seq.first().cloned()
+                        {
+                            *hv = first;
+                        }
+                        coerce_yaml_string(hv);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(YamlValue::Object(emap)) = pmap.get_mut("ech-opts") {
+            strip_null_entries(emap);
+            if let Some(qsn) = emap.remove("query_server_name")
+                && !emap.contains_key("query-server-name")
+            {
+                emap.insert(yaml_key("query-server-name"), qsn);
+            }
+            if let Some(en) = emap.get_mut("enable") {
+                coerce_yaml_bool(en);
+            }
+            for ek in ["config", "query-server-name"] {
+                if let Some(v) = emap.get_mut(ek) {
+                    coerce_yaml_string(v);
+                }
+            }
+        }
     }
 
     if force_tls_default && !pmap.contains_key("tls") {
@@ -1721,6 +1864,10 @@ fn normalize_proxy_yaml_item(item: &mut YamlValue) {
         "idle-session-check-interval",
         "idle-session-timeout",
         "min-idle-session",
+        "insecure-concurrency",
+        "idle-timeout",
+        "tunnel-timeout",
+        "udp-over-tcp-version",
     ] {
         if let Some(v) = pmap.get_mut(num_k) {
             coerce_yaml_u64(v);
@@ -1738,6 +1885,8 @@ fn normalize_proxy_yaml_item(item: &mut YamlValue) {
         "global-padding",
         "reduce-rtt",
         "disable-sni",
+        "padding",
+        "udp-over-tcp",
     ] {
         if let Some(v) = pmap.get_mut(bool_k) {
             coerce_yaml_bool(v);
@@ -3499,6 +3648,29 @@ pub struct RealityOptsConfig {
     pub spider_x: Option<String>,
 }
 
+fn default_naive_protocol() -> String {
+    "https".to_string()
+}
+
+fn default_uot_version() -> u8 {
+    1
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EchOptsConfig {
+    #[serde(default)]
+    pub enable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<String>,
+    #[serde(
+        default,
+        rename = "query-server-name",
+        alias = "query_server_name",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub query_server_name: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ProxyNodeConfig {
@@ -3748,6 +3920,84 @@ pub enum ProxyNodeConfig {
         #[serde(default, skip_serializing_if = "HashMap::is_empty")]
         headers: HashMap<String, String>,
     },
+    Naive {
+        name: String,
+        server: String,
+        port: u16,
+        #[serde(default = "default_naive_protocol")]
+        protocol: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        username: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        password: Option<String>,
+        #[serde(default, alias = "servername", skip_serializing_if = "Option::is_none")]
+        sni: Option<String>,
+        #[serde(default, rename = "skip-cert-verify")]
+        skip_cert_verify: bool,
+        #[serde(
+            default,
+            alias = "ca-str",
+            alias = "ca_str",
+            skip_serializing_if = "Option::is_none"
+        )]
+        ca: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        alpn: Vec<String>,
+        #[serde(
+            default,
+            rename = "ech-opts",
+            alias = "ech_opts",
+            skip_serializing_if = "Option::is_none"
+        )]
+        ech_opts: Option<EchOptsConfig>,
+        #[serde(default = "default_true")]
+        padding: bool,
+        #[serde(
+            default,
+            rename = "insecure-concurrency",
+            alias = "insecure_concurrency",
+            skip_serializing_if = "Option::is_none"
+        )]
+        insecure_concurrency: Option<usize>,
+        #[serde(
+            default,
+            rename = "idle-timeout",
+            alias = "idle_timeout",
+            skip_serializing_if = "Option::is_none"
+        )]
+        idle_timeout: Option<u64>,
+        #[serde(
+            default,
+            rename = "tunnel-timeout",
+            alias = "tunnel_timeout",
+            skip_serializing_if = "Option::is_none"
+        )]
+        tunnel_timeout: Option<u64>,
+        #[serde(
+            default,
+            rename = "extra-headers",
+            alias = "extra_headers",
+            skip_serializing_if = "HashMap::is_empty"
+        )]
+        extra_headers: HashMap<String, String>,
+        #[serde(
+            default,
+            rename = "congestion-controller",
+            alias = "quic-congestion-controller",
+            skip_serializing_if = "Option::is_none"
+        )]
+        congestion_controller: Option<String>,
+        #[serde(default)]
+        udp: bool,
+        #[serde(default, rename = "udp-over-tcp", alias = "uot")]
+        udp_over_tcp: bool,
+        #[serde(
+            default = "default_uot_version",
+            rename = "udp-over-tcp-version",
+            alias = "uot-version"
+        )]
+        udp_over_tcp_version: u8,
+    },
 }
 
 impl ProxyNodeConfig {
@@ -3761,7 +4011,8 @@ impl ProxyNodeConfig {
             | Self::Anytls { name, .. }
             | Self::Trojan { name, .. }
             | Self::Socks5 { name, .. }
-            | Self::Http { name, .. } => name,
+            | Self::Http { name, .. }
+            | Self::Naive { name, .. } => name,
         }
     }
 
@@ -3775,7 +4026,8 @@ impl ProxyNodeConfig {
             | Self::Anytls { name, .. }
             | Self::Trojan { name, .. }
             | Self::Socks5 { name, .. }
-            | Self::Http { name, .. } => {
+            | Self::Http { name, .. }
+            | Self::Naive { name, .. } => {
                 *name = new_name;
             }
         }
@@ -3791,7 +4043,8 @@ impl ProxyNodeConfig {
             | Self::Anytls { server, port, .. }
             | Self::Trojan { server, port, .. }
             | Self::Socks5 { server, port, .. }
-            | Self::Http { server, port, .. } => (server.as_str(), *port),
+            | Self::Http { server, port, .. }
+            | Self::Naive { server, port, .. } => (server.as_str(), *port),
         }
     }
 
@@ -3879,6 +4132,16 @@ impl ProxyNodeConfig {
                     "HTTP"
                 }
             }
+            Self::Naive { protocol, .. } => {
+                let p = protocol.trim().to_ascii_lowercase();
+                if p == "quic" || p == "h3" {
+                    "Naive+QUIC"
+                } else if p == "http" || p == "h1" {
+                    "Naive+HTTP"
+                } else {
+                    "Naive"
+                }
+            }
         }
     }
 
@@ -3951,6 +4214,20 @@ impl ProxyNodeConfig {
                     *v = REDACTED_SECRET.to_string();
                 }
             }
+            Self::Naive {
+                password,
+                extra_headers,
+                ..
+            } => {
+                if let Some(p) = password
+                    && !p.is_empty()
+                {
+                    *p = REDACTED_SECRET.to_string();
+                }
+                for v in extra_headers.values_mut() {
+                    *v = REDACTED_SECRET.to_string();
+                }
+            }
         }
         copy
     }
@@ -3988,6 +4265,14 @@ impl ProxyNodeConfig {
             } => {
                 password.as_deref() == Some(REDACTED_SECRET)
                     || headers.values().any(|v| v == REDACTED_SECRET)
+            }
+            Self::Naive {
+                password,
+                extra_headers,
+                ..
+            } => {
+                password.as_deref() == Some(REDACTED_SECRET)
+                    || extra_headers.values().any(|v| v == REDACTED_SECRET)
             }
         }
     }
@@ -4118,6 +4403,34 @@ impl ProxyNodeConfig {
                     *password = orig_pass.clone();
                 }
                 for (hk, hv) in headers.iter_mut() {
+                    if hv == REDACTED_SECRET
+                        && let Some(orig_val) = orig_headers.get(hk).or_else(|| {
+                            orig_headers
+                                .iter()
+                                .find(|(ok, _)| ok.eq_ignore_ascii_case(hk))
+                                .map(|(_, ov)| ov)
+                        })
+                    {
+                        *hv = orig_val.clone();
+                    }
+                }
+            }
+            (
+                Self::Naive {
+                    password,
+                    extra_headers,
+                    ..
+                },
+                Self::Naive {
+                    password: orig_pass,
+                    extra_headers: orig_headers,
+                    ..
+                },
+            ) => {
+                if password.as_deref() == Some(REDACTED_SECRET) {
+                    *password = orig_pass.clone();
+                }
+                for (hk, hv) in extra_headers.iter_mut() {
                     if hv == REDACTED_SECRET
                         && let Some(orig_val) = orig_headers.get(hk).or_else(|| {
                             orig_headers
@@ -5282,5 +5595,160 @@ rules:
                 "relative file rule-provider path {good_path:?} should pass config validation"
             );
         }
+    }
+
+    #[test]
+    fn naive_proxy_yaml_aliases_validation_redaction_and_restore() {
+        let (_cfg, cert_der) = crate::crypto::tls::generate_self_signed_server_config(
+            &["edge.example.com".to_string()],
+            &[],
+        )
+        .expect("generate self-signed cert");
+        let pem = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----",
+            base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                cert_der.as_ref()
+            )
+        );
+        let yaml = format!(
+            r#"
+proxies:
+  - name: naive-crlf
+    type: naiveproxy
+    server: edge.example.com
+    port: 443
+    protocol: quic
+    username: alice
+    password: super-secret-password
+    sni: edge.example.com
+    ca-str: |
+      {pem_indented}
+    extra-headers: "X-Token: hdr-secret-123\r\nUser-Agent: CustomUA/1.0"
+    insecure_concurrency: 2
+    idle_timeout: 300s
+    tunnel_timeout: 600s
+    udp: true
+    uot: true
+    uot-version: 2
+    congestion_controller: cubic
+  - name: naive-map
+    type: naive
+    server: edge2.example.com
+    port: 8443
+    extra-headers:
+      X-Api-Key: map-secret-456
+rules:
+  - MATCH,DIRECT
+"#,
+            pem_indented = pem.replace('\n', "\n      ")
+        );
+        let parsed = ClashConfig::from_yaml_str(&yaml).expect("parse naive YAML");
+        assert_eq!(parsed.proxies.len(), 2);
+        assert_eq!(parsed.proxies[0].protocol_label(), "Naive+QUIC");
+        assert_eq!(parsed.proxies[1].protocol_label(), "Naive");
+        match &parsed.proxies[0] {
+            ProxyNodeConfig::Naive {
+                protocol,
+                padding,
+                insecure_concurrency,
+                idle_timeout,
+                tunnel_timeout,
+                extra_headers,
+                congestion_controller,
+                udp,
+                udp_over_tcp,
+                udp_over_tcp_version,
+                ..
+            } => {
+                assert_eq!(protocol, "quic");
+                assert!(*padding);
+                assert_eq!(*insecure_concurrency, Some(2));
+                assert_eq!(*idle_timeout, Some(300));
+                assert_eq!(*tunnel_timeout, Some(600));
+                assert_eq!(
+                    extra_headers.get("X-Token").map(String::as_str),
+                    Some("hdr-secret-123")
+                );
+                assert_eq!(
+                    extra_headers.get("User-Agent").map(String::as_str),
+                    Some("CustomUA/1.0")
+                );
+                assert_eq!(congestion_controller.as_deref(), Some("cubic"));
+                assert!(*udp && *udp_over_tcp);
+                assert_eq!(*udp_over_tcp_version, 2);
+            }
+            other => panic!("expected Naive variant, got {other:?}"),
+        }
+
+        // Redaction + restore roundtrip
+        let redacted = parsed.redacted();
+        assert!(redacted.proxies[0].has_redacted_credentials());
+        let redacted_yaml = redacted.to_yaml_string().expect("serialize redacted");
+        assert!(!redacted_yaml.contains("super-secret-password"));
+        assert!(!redacted_yaml.contains("hdr-secret-123"));
+        assert!(!redacted_yaml.contains("map-secret-456"));
+        assert!(ClashConfig::from_yaml_str(&redacted_yaml).is_err());
+        let mut restored =
+            ClashConfig::from_yaml_str_unchecked(&redacted_yaml).expect("parse redacted unchecked");
+        assert!(restored.validate().is_err());
+        restored.restore_redacted_from(&parsed);
+        assert!(restored.validate().is_ok());
+        match &restored.proxies[0] {
+            ProxyNodeConfig::Naive {
+                password,
+                extra_headers,
+                ..
+            } => {
+                assert_eq!(password.as_deref(), Some("super-secret-password"));
+                assert_eq!(
+                    extra_headers.get("X-Token").map(String::as_str),
+                    Some("hdr-secret-123")
+                );
+            }
+            other => panic!("expected Naive variant, got {other:?}"),
+        }
+
+        // Invalid PEM CA fails closed
+        let bad_ca = r#"
+proxies:
+  - name: bad-ca
+    type: naive
+    server: edge.example.com
+    port: 443
+    ca: /etc/passwd
+rules:
+  - MATCH,DIRECT
+"#;
+        assert!(ClashConfig::from_yaml_str(bad_ca).is_err());
+
+        // ECH on plaintext HTTP fails closed
+        let bad_ech = r#"
+proxies:
+  - name: bad-ech
+    type: naive
+    server: edge.example.com
+    port: 80
+    protocol: http
+    ech-opts:
+      enable: true
+rules:
+  - MATCH,DIRECT
+"#;
+        assert!(ClashConfig::from_yaml_str(bad_ech).is_err());
+
+        // Unsupported ws-opts fails in sanitize
+        let bad_ws = r#"
+proxies:
+  - name: bad-ws
+    type: naive
+    server: edge.example.com
+    port: 443
+    ws-opts:
+      path: /ws
+rules:
+  - MATCH,DIRECT
+"#;
+        assert!(ClashConfig::from_yaml_str(bad_ws).is_err());
     }
 }

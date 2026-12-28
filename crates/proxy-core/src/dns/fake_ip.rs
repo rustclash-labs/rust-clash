@@ -3504,6 +3504,26 @@ impl FakeIpDnsEngine {
             .collect())
     }
 
+    /// Query upstream DNS for RFC 9460 `HTTPS` (TYPE 65) records and extract `ECHConfigList`
+    /// values (`SvcParamKey = 5`). Bypasses Fake-IP and `dns.ipv6: false` suppression because
+    /// ECH bootstrapping is an internal transport query rather than a client AAAA/`ipv6hint` lookup.
+    pub async fn query_https_ech_configs(
+        &self,
+        domain: &str,
+    ) -> Result<(Vec<Vec<u8>>, Option<u32>)> {
+        let normalized = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        let tx_id: u16 = rand::random();
+        let pkt = build_dns_query(tx_id, &normalized, QTYPE_HTTPS);
+        let resp = if let Some(pol_ups) =
+            Self::matching_policy_upstreams(&self.policy_rules, &normalized)
+        {
+            self.exchange_with_upstream_slice(pol_ups, &pkt).await?
+        } else {
+            self.exchange_with_upstreams(&pkt).await?
+        };
+        crate::dns::wire::parse_https_ech_configs(&resp)
+    }
+
     /// Spawn a local UDP DNS server listening on `listen_addr` with bounded concurrency.
     pub async fn spawn_udp_server(
         self: Arc<Self>,
