@@ -90,6 +90,7 @@ type NodeProto =
   | "trojan"
   | "ss"
   | "anytls"
+  | "naive"
   | "socks5"
   | "http";
 
@@ -226,6 +227,15 @@ export const ProxiesView: React.FC<ProxiesViewProps> = ({
   const [anytlsSni, setAnytlsSni] = useState("");
   const [anytlsSkipVerify, setAnytlsSkipVerify] = useState(false);
   const [anytlsAlpn, setAnytlsAlpn] = useState("h2, http/1.1");
+
+  const [naiveProtocol, setNaiveProtocol] = useState<"https" | "quic" | "http">("https");
+  const [naivePadding, setNaivePadding] = useState(true);
+  const [naiveUdpOverTcp, setNaiveUdpOverTcp] = useState(false);
+  const [naiveUotVersion, setNaiveUotVersion] = useState<1 | 2>(1);
+  const [naiveConcurrency, setNaiveConcurrency] = useState("1");
+  const [naiveCongestion, setNaiveCongestion] = useState("bbr");
+  const [naiveSni, setNaiveSni] = useState("");
+  const [naiveSkipVerify, setNaiveSkipVerify] = useState(false);
 
   const [authUsername, setAuthUsername] = useState("");
   const [authPassword, setAuthPassword] = useState("");
@@ -407,6 +417,14 @@ export const ProxiesView: React.FC<ProxiesViewProps> = ({
     setAnytlsSni("");
     setAnytlsSkipVerify(false);
     setAnytlsAlpn("h2, http/1.1");
+    setNaiveProtocol("https");
+    setNaivePadding(true);
+    setNaiveUdpOverTcp(false);
+    setNaiveUotVersion(1);
+    setNaiveConcurrency("1");
+    setNaiveCongestion("bbr");
+    setNaiveSni("");
+    setNaiveSkipVerify(false);
     setAuthUsername("");
     setAuthPassword("");
     setAuthHadSavedPassword(false);
@@ -573,6 +591,31 @@ export const ProxiesView: React.FC<ProxiesViewProps> = ({
       setAnytlsSni(node.sni ?? "");
       setAnytlsSkipVerify(Boolean(node["skip-cert-verify"]));
       setAnytlsAlpn((node.alpn ?? []).join(", "));
+    } else if (node.type === "naive") {
+      const p = (node.protocol ?? "https").toLowerCase();
+      setNaiveProtocol(
+        p === "quic" || p === "h3"
+          ? "quic"
+          : p === "http" || p === "h1"
+            ? "http"
+            : "https",
+      );
+      setAuthUsername(node.username ?? "");
+      setAuthPassword("");
+      setAuthHadSavedPassword(Boolean(node.password));
+      setNaiveSni(node.sni ?? "");
+      setNaiveSkipVerify(Boolean(node["skip-cert-verify"]));
+      setNaivePadding(node.padding !== false);
+      const uot = Boolean(node["udp-over-tcp"]);
+      setNaiveUdpOverTcp(uot);
+      setUdpEnabled(Boolean(node.udp && uot));
+      setNaiveUotVersion(node["udp-over-tcp-version"] === 2 ? 2 : 1);
+      setNaiveConcurrency(
+        node["insecure-concurrency"] && node["insecure-concurrency"] > 0
+          ? String(node["insecure-concurrency"])
+          : "1",
+      );
+      setNaiveCongestion(node["congestion-controller"] ?? "bbr");
     } else if (node.type === "socks5" || node.type === "http") {
       setAuthUsername(node.username ?? "");
       setAuthPassword("");
@@ -1243,6 +1286,55 @@ export const ProxiesView: React.FC<ProxiesViewProps> = ({
         sni: proxySni.trim() || null,
         "skip-cert-verify": proxySkipVerify,
         ...(origHttp?.headers ? { headers: origHttp.headers } : {}),
+      };
+    }
+
+    if (proto === "naive") {
+      const passTrimmed = authPassword.trim();
+      const resolvedPass = passTrimmed
+        ? passTrimmed
+        : sameProto && authHadSavedPassword
+          ? REDACTED_SECRET
+          : null;
+      const origNaive =
+        sameProto && editingOriginalNode?.type === "naive"
+          ? editingOriginalNode
+          : null;
+      const parsedConc = Number.parseInt(naiveConcurrency.trim(), 10);
+      const validConc =
+        Number.isFinite(parsedConc) && parsedConc > 0
+          ? Math.min(parsedConc, 16)
+          : 1;
+      return {
+        type: "naive",
+        name: cleanName,
+        server: cleanHost,
+        port: portNum,
+        protocol: naiveProtocol,
+        username: authUsername.trim() || null,
+        password: resolvedPass,
+        sni: naiveSni.trim() || null,
+        "skip-cert-verify": naiveSkipVerify,
+        padding: naivePadding,
+        "insecure-concurrency": validConc,
+        ...(naiveProtocol === "quic"
+          ? { "congestion-controller": naiveCongestion }
+          : {}),
+        udp: naiveUdpOverTcp,
+        "udp-over-tcp": naiveUdpOverTcp,
+        "udp-over-tcp-version": naiveUotVersion,
+        ...(origNaive?.ca ? { ca: origNaive.ca } : {}),
+        ...(origNaive?.alpn ? { alpn: origNaive.alpn } : {}),
+        ...(origNaive?.["ech-opts"] ? { "ech-opts": origNaive["ech-opts"] } : {}),
+        ...(origNaive?.["extra-headers"]
+          ? { "extra-headers": origNaive["extra-headers"] }
+          : {}),
+        ...(origNaive?.["idle-timeout"] !== undefined
+          ? { "idle-timeout": origNaive["idle-timeout"] }
+          : {}),
+        ...(origNaive?.["tunnel-timeout"] !== undefined
+          ? { "tunnel-timeout": origNaive["tunnel-timeout"] }
+          : {}),
       };
     }
 
@@ -2050,8 +2142,8 @@ export const ProxiesView: React.FC<ProxiesViewProps> = ({
                 >
                   <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
                     {tr(
-                      "支持 vless://、vmess://、ss://、trojan://、hy2://、tuic://、anytls://、Base64 列表与 Clash YAML",
-                      "Supports vless://, vmess://, ss://, trojan://, hy2://, tuic://, anytls://, Base64 lists & Clash YAML",
+                      "支持 vless://、vmess://、ss://、trojan://、hy2://、tuic://、anytls://、naive+https://、Base64 列表与 Clash YAML",
+                      "Supports vless://, vmess://, ss://, trojan://, hy2://, tuic://, anytls://, naive+https://, Base64 lists & Clash YAML",
                     )}
                   </span>
                   <div style={{ display: "flex", gap: 6 }}>
@@ -2169,6 +2261,7 @@ export const ProxiesView: React.FC<ProxiesViewProps> = ({
                       <option value="trojan">Trojan</option>
                       <option value="ss">Shadowsocks (SS / SS-2022)</option>
                       <option value="anytls">AnyTLS v2</option>
+                      <option value="naive">NaiveProxy (HTTP/2 &amp; QUIC)</option>
                       <option value="socks5">SOCKS5</option>
                       <option value="http">HTTP / HTTPS</option>
                     </select>
@@ -2696,6 +2789,112 @@ export const ProxiesView: React.FC<ProxiesViewProps> = ({
                     </>
                   )}
 
+                  {proto === "naive" && (
+                    <>
+                      <div className="form-field">
+                        <label className="form-label">
+                          {tr("传输协议", "Transport Protocol")}
+                        </label>
+                        <select
+                          className="select"
+                          value={naiveProtocol}
+                          onChange={(e) =>
+                            setNaiveProtocol(
+                              e.target.value as "https" | "quic" | "http",
+                            )
+                          }
+                        >
+                          <option value="https">HTTPS (HTTP/2 &amp; H1.1)</option>
+                          <option value="quic">QUIC (HTTP/3)</option>
+                          <option value="http">HTTP (HTTP/1.1)</option>
+                        </select>
+                      </div>
+                      <div className="form-field">
+                        <label className="form-label">
+                          {tr("并发连接数 (1-16)", "Insecure Concurrency (1-16)")}
+                        </label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={16}
+                          className="input mono"
+                          value={naiveConcurrency}
+                          onChange={(e) => setNaiveConcurrency(e.target.value)}
+                        />
+                      </div>
+                      <div className="form-field">
+                        <label className="form-label">
+                          {tr("用户名 (可选)", "Username (optional)")}
+                        </label>
+                        <input
+                          className="input"
+                          value={authUsername}
+                          onChange={(e) => setAuthUsername(e.target.value)}
+                        />
+                      </div>
+                      <div className="form-field">
+                        <label className="form-label">
+                          {tr("密码 (可选)", "Password (optional)")}
+                        </label>
+                        <input
+                          type="password"
+                          className="input mono"
+                          placeholder={
+                            canPreserveCredentials && authHadSavedPassword
+                              ? keepSecretPlaceholder("密码", "password")
+                              : tr("留空则无认证", "Leave empty for none")
+                          }
+                          value={authPassword}
+                          onChange={(e) => setAuthPassword(e.target.value)}
+                        />
+                      </div>
+                      {naiveProtocol !== "http" && (
+                        <div className="form-field">
+                          <label className="form-label">SNI</label>
+                          <input
+                            className="input mono"
+                            placeholder="edge.example.com"
+                            value={naiveSni}
+                            onChange={(e) => setNaiveSni(e.target.value)}
+                          />
+                        </div>
+                      )}
+                      {naiveProtocol === "quic" && (
+                        <div className="form-field">
+                          <label className="form-label">
+                            {tr("拥塞控制", "Congestion Control")}
+                          </label>
+                          <select
+                            className="select"
+                            value={naiveCongestion}
+                            onChange={(e) => setNaiveCongestion(e.target.value)}
+                          >
+                            <option value="bbr">BBR</option>
+                            <option value="cubic">Cubic</option>
+                            <option value="new_reno">NewReno</option>
+                          </select>
+                        </div>
+                      )}
+                      {naiveUdpOverTcp && (
+                        <div className="form-field">
+                          <label className="form-label">
+                            {tr("UoT 协议版本", "UoT Version")}
+                          </label>
+                          <select
+                            className="select"
+                            value={naiveUotVersion}
+                            onChange={(e) =>
+                              setNaiveUotVersion(e.target.value === "2" ? 2 : 1)
+                            }
+                          >
+                            <option value={1}>v1 (sp.udp-over-tcp.arpa)</option>
+                            <option value={2}>v2 (sp.v2.udp-over-tcp.arpa)</option>
+                          </select>
+                        </div>
+                      )}
+                    </>
+                  )}
+
                   {(proto === "socks5" || proto === "http") && (
                     <>
                       <div className="form-field">
@@ -3021,6 +3220,62 @@ export const ProxiesView: React.FC<ProxiesViewProps> = ({
                         {tr("跳过证书校验", "Skip Cert Verify")}
                       </label>
                     )}
+                    {proto === "naive" && (
+                      <>
+                        <label
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 6,
+                            fontSize: 12.5,
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={naivePadding}
+                            onChange={(e) => setNaivePadding(e.target.checked)}
+                          />
+                          {tr("启用填充 (Padding)", "Variant1 Padding")}
+                        </label>
+                        {naiveProtocol !== "http" && (
+                          <label
+                            style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 6,
+                              fontSize: 12.5,
+                            }}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={naiveSkipVerify}
+                              onChange={(e) =>
+                                setNaiveSkipVerify(e.target.checked)
+                              }
+                            />
+                            {tr("跳过证书校验", "Skip Cert Verify")}
+                          </label>
+                        )}
+                        <label
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 6,
+                            fontSize: 12.5,
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={naiveUdpOverTcp}
+                            onChange={(e) => {
+                              setNaiveUdpOverTcp(e.target.checked);
+                              setUdpEnabled(e.target.checked);
+                            }}
+                          />
+                          {tr("UDP over TCP (UoT)", "UDP over TCP (UoT)")}
+                        </label>
+                      </>
+                    )}
                     {(proto === "socks5" || proto === "http") && (
                       <>
                         <label
@@ -3059,7 +3314,7 @@ export const ProxiesView: React.FC<ProxiesViewProps> = ({
                         )}
                       </>
                     )}
-                    {proto !== "http" && (
+                    {proto !== "http" && proto !== "naive" && (
                       <label
                         style={{
                           display: "inline-flex",

@@ -30,6 +30,8 @@ use crate::{
 pub const UOT_V2_MAGIC_DOMAIN: &str = "sp.v2.udp-over-tcp.arpa";
 /// Legacy `sing/common/uot` v1 magic domain (`LegacyVersion = 1`).
 pub const UOT_V1_MAGIC_DOMAIN: &str = "udp-over-tcp.arpa";
+/// Documented `sing-box` / `mihomo` UoT v1 magic domain.
+pub const UOT_V1_SP_MAGIC_DOMAIN: &str = "sp.udp-over-tcp.arpa";
 
 const UOT_AF_IPV4: u8 = 0x00;
 const UOT_AF_IPV6: u8 = 0x01;

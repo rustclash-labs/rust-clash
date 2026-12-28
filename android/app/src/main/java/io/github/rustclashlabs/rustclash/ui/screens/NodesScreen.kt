@@ -436,7 +436,7 @@ fun NodesScreen(
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "支持离线或连接状态下直接导入 vless://、vmess://、ss://、trojan://、hy2://、tuic://、anytls://、socks5:// 分享链接、Base64 订阅、Clash YAML 或 HTTPS 订阅链接。",
+                        text = "支持离线或连接状态下直接导入 vless://、vmess://、ss://、trojan://、hy2://、tuic://、anytls://、naive+https://、socks5:// 分享链接、Base64 订阅、Clash YAML 或 HTTPS 订阅链接。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -967,7 +967,7 @@ fun ImportPayloadBottomSheet(
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "支持单条或多行 vless://、vmess://、ss://、trojan://、hy2://、tuic://、anytls://、socks5:// 分享链接、Base64 订阅、Clash YAML 或 HTTPS 订阅链接。",
+                text = "支持单条或多行 vless://、vmess://、ss://、trojan://、hy2://、tuic://、anytls://、naive+https://、socks5:// 分享链接、Base64 订阅、Clash YAML 或 HTTPS 订阅链接。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -1048,7 +1048,7 @@ fun ImportPayloadBottomSheet(
                 shape = RoundedCornerShape(14.dp),
                 placeholder = {
                     Text(
-                        text = "在此粘贴节点链接 (vless:// / vmess:// / ss:// / trojan:// / hy2:// / tuic:// / anytls:// / socks5://)、Base64 文本、Clash YAML 或 https:// 订阅地址…",
+                        text = "在此粘贴节点链接 (vless:// / vmess:// / ss:// / trojan:// / hy2:// / tuic:// / anytls:// / naive+https:// / socks5://)、Base64 文本、Clash YAML 或 https:// 订阅地址…",
                         style = MaterialTheme.typography.bodySmall,
                     )
                 },
@@ -1262,6 +1262,12 @@ fun NodeEditorDialog(
     var tuicUdpRelayMode by remember(existingNode, cloneFromName) { mutableStateOf(initialDraft.tuicUdpRelayMode) }
     var tuicCongestion by remember(existingNode, cloneFromName) { mutableStateOf(initialDraft.tuicCongestion) }
     var tuicZeroRtt by remember(existingNode, cloneFromName) { mutableStateOf(initialDraft.tuicZeroRtt) }
+    var naiveProtocol by remember(existingNode, cloneFromName) { mutableStateOf(initialDraft.naiveProtocol) }
+    var naivePadding by remember(existingNode, cloneFromName) { mutableStateOf(initialDraft.naivePadding) }
+    var naiveUdpOverTcp by remember(existingNode, cloneFromName) { mutableStateOf(initialDraft.naiveUdpOverTcp) }
+    var naiveUotVersion by remember(existingNode, cloneFromName) { mutableStateOf(initialDraft.naiveUotVersion) }
+    var naiveConcurrencyText by remember(existingNode, cloneFromName) { mutableStateOf(initialDraft.naiveConcurrencyText) }
+    var naiveCongestion by remember(existingNode, cloneFromName) { mutableStateOf(initialDraft.naiveCongestion) }
     var transportNet by remember(existingNode, cloneFromName) { mutableStateOf(initialDraft.transportNet) }
     var wsPath by remember(existingNode, cloneFromName) { mutableStateOf(initialDraft.wsPath) }
     var wsHost by remember(existingNode, cloneFromName) { mutableStateOf(initialDraft.wsHost) }
@@ -1294,7 +1300,7 @@ fun NodeEditorDialog(
         (selectedProto == "vless" && !vlessReality && vlessFlow.isBlank()) ||
             selectedProto == "vmess" ||
             selectedProto == "trojan"
-    val isAuthOptional = selectedProto == "socks5" || selectedProto == "http"
+    val isAuthOptional = selectedProto == "socks5" || selectedProto == "http" || selectedProto == "naive"
     val protoSwitchedOnEdit = hasBaseSource && selectedProto != existingProto
     val canPreserveSourceSecrets = hasBaseSource && !protoSwitchedOnEdit
     val hasRedactedVlessEnc = NodeEditorSupport.hasRedactedVlessEncryption(existingNode)
@@ -1357,7 +1363,9 @@ fun NodeEditorDialog(
                                     clearErrors()
                                     if (protoKey == "http") {
                                         udpEnabled = false
-                                    } else if (!hasBaseSource || prevProto == "http") {
+                                    } else if (protoKey == "naive") {
+                                        udpEnabled = naiveUdpOverTcp
+                                    } else if (!hasBaseSource || prevProto == "http" || prevProto == "naive") {
                                         udpEnabled = true
                                     }
                                     cipherOrEnc = NodeEditorSupport.resolveCipherOnProtocolSwitch(
@@ -1365,7 +1373,7 @@ fun NodeEditorDialog(
                                         currentCipherOrEnc = cipherOrEnc,
                                         existingNode = existingNode,
                                     )
-                                    if (protoKey in setOf("vless", "trojan", "anytls", "hysteria2", "tuic")) {
+                                    if (protoKey in setOf("vless", "trojan", "anytls", "naive", "hysteria2", "tuic")) {
                                         tlsEnabled = true
                                     }
                                 }
@@ -1801,7 +1809,109 @@ fun NodeEditorDialog(
                     }
                 }
 
-                if (selectedProto in setOf("vless", "vmess", "trojan", "hysteria2", "tuic", "anytls", "socks5", "http")) {
+                if (selectedProto == "naive") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("协议：", style = MaterialTheme.typography.bodySmall)
+                        listOf("https" to "HTTPS (H2)", "quic" to "QUIC (H3)", "http" to "HTTP").forEach { (pk, pl) ->
+                            FilterChip(
+                                selected = naiveProtocol.equals(pk, ignoreCase = true),
+                                enabled = !isSaving,
+                                onClick = {
+                                    naiveProtocol = pk
+                                    clearErrors()
+                                },
+                                label = { Text(pl, style = MaterialTheme.typography.labelSmall) },
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = naiveConcurrencyText,
+                        onValueChange = {
+                            naiveConcurrencyText = it.filter { ch -> ch.isDigit() }
+                            clearErrors()
+                        },
+                        enabled = !isSaving,
+                        label = { Text("并发隧道数 (insecure-concurrency, 1-16)") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (naiveProtocol.equals("quic", ignoreCase = true)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("拥塞控制：", style = MaterialTheme.typography.bodySmall)
+                            listOf("bbr" to "BBR", "cubic" to "CUBIC", "new_reno" to "NewReno").forEach { (ccKey, ccLabel) ->
+                                FilterChip(
+                                    selected = naiveCongestion.equals(ccKey, ignoreCase = true),
+                                    enabled = !isSaving,
+                                    onClick = {
+                                        naiveCongestion = ccKey
+                                        clearErrors()
+                                    },
+                                    label = { Text(ccLabel, style = MaterialTheme.typography.labelSmall) },
+                                )
+                            }
+                        }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(
+                            checked = naivePadding,
+                            enabled = !isSaving,
+                            onCheckedChange = {
+                                naivePadding = it
+                                clearErrors()
+                            },
+                        )
+                        Text("启用 Variant1 双向填充 (padding)", style = MaterialTheme.typography.bodySmall)
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("启用 UDP over TCP (UoT)", style = MaterialTheme.typography.bodySmall)
+                        Switch(
+                            checked = naiveUdpOverTcp,
+                            enabled = !isSaving,
+                            onCheckedChange = {
+                                naiveUdpOverTcp = it
+                                udpEnabled = it
+                                clearErrors()
+                            },
+                        )
+                    }
+                    if (naiveUdpOverTcp) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("UoT 版本：", style = MaterialTheme.typography.bodySmall)
+                            listOf(1 to "v1", 2 to "v2").forEach { (ver, verLabel) ->
+                                FilterChip(
+                                    selected = naiveUotVersion == ver,
+                                    enabled = !isSaving,
+                                    onClick = {
+                                        naiveUotVersion = ver
+                                        clearErrors()
+                                    },
+                                    label = { Text(verLabel, style = MaterialTheme.typography.labelSmall) },
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (selectedProto in setOf("vless", "vmess", "trojan", "hysteria2", "tuic", "anytls", "socks5", "http") ||
+                    (selectedProto == "naive" && !naiveProtocol.equals("http", ignoreCase = true))
+                ) {
                     OutlinedTextField(
                         value = sni,
                         onValueChange = {
@@ -1824,7 +1934,8 @@ fun NodeEditorDialog(
                 }
 
                 if ((selectedProto == "vless" && !vlessReality) ||
-                    selectedProto in setOf("vmess", "trojan", "hysteria2", "tuic", "anytls")
+                    selectedProto in setOf("vmess", "trojan", "hysteria2", "tuic", "anytls") ||
+                    (selectedProto == "naive" && !naiveProtocol.equals("http", ignoreCase = true))
                 ) {
                     OutlinedTextField(
                         value = alpnText,
@@ -1855,7 +1966,8 @@ fun NodeEditorDialog(
                     }
                 }
                 if ((selectedProto == "vless" && !vlessReality) ||
-                    selectedProto in setOf("vmess", "trojan", "hysteria2", "tuic", "anytls", "socks5", "http")
+                    selectedProto in setOf("vmess", "trojan", "hysteria2", "tuic", "anytls", "socks5", "http") ||
+                    (selectedProto == "naive" && !naiveProtocol.equals("http", ignoreCase = true))
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(
@@ -1869,7 +1981,7 @@ fun NodeEditorDialog(
                         Text("跳过证书校验 (仅测试环境)", style = MaterialTheme.typography.bodySmall)
                     }
                 }
-                if (selectedProto != "http") {
+                if (selectedProto != "http" && selectedProto != "naive") {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -1934,6 +2046,12 @@ fun NodeEditorDialog(
                         tuicUdpRelayMode = tuicUdpRelayMode,
                         tuicCongestion = tuicCongestion,
                         tuicZeroRtt = tuicZeroRtt,
+                        naiveProtocol = naiveProtocol,
+                        naivePadding = naivePadding,
+                        naiveUdpOverTcp = naiveUdpOverTcp,
+                        naiveUotVersion = naiveUotVersion,
+                        naiveConcurrencyText = naiveConcurrencyText,
+                        naiveCongestion = naiveCongestion,
                         transportNet = transportNet,
                         wsPath = wsPath,
                         wsHost = wsHost,

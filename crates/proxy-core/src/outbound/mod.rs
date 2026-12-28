@@ -1,6 +1,7 @@
 pub mod anytls;
 pub mod http_proxy;
 pub mod hysteria2;
+pub mod naive;
 pub mod quic_common;
 pub mod socks5;
 pub mod ss;

@@ -1216,3 +1216,557 @@ async fn hysteria2_and_tuic_low_power_mode_and_network_switch_preserve_active_st
     tuic_srv.shutdown().await;
     let _ = shutdown_tx.send(true);
 }
+
+fn cert_der_to_pem(der: &[u8]) -> String {
+    format!(
+        "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----",
+        STANDARD.encode(der)
+    )
+}
+
+fn naive_test_cfg(
+    name: &str,
+    port: u16,
+    protocol: proxy_core::outbound::naive::NaiveProtocol,
+    password: Option<&str>,
+    ca_pem: Option<String>,
+    padding: bool,
+) -> proxy_core::outbound::naive::NaiveOutboundConfig {
+    proxy_core::outbound::naive::NaiveOutboundConfig {
+        name: name.to_string(),
+        server: "127.0.0.1".to_string(),
+        port,
+        username: Some("alice".to_string()),
+        password: password.map(str::to_string),
+        protocol,
+        sni: Some("localhost".to_string()),
+        skip_cert_verify: false,
+        custom_ca_pem: ca_pem,
+        extra_ca_der: Vec::new(),
+        alpn: Vec::new(),
+        ech: None,
+        padding,
+        insecure_concurrency: 1,
+        idle_timeout: Duration::from_secs(30),
+        tunnel_timeout: Duration::from_secs(300),
+        extra_headers: std::collections::HashMap::new(),
+        congestion: proxy_core::outbound::quic_common::QuicCongestionControl::Bbr,
+        udp: false,
+        udp_over_tcp: false,
+        udp_over_tcp_version: 1,
+    }
+}
+
+#[tokio::test]
+async fn naive_https_h2_padding_modes_multiplex_extra_headers_custom_ca_and_auth() {
+    use proxy_core::outbound::naive::{
+        NaiveOutbound, NaiveProtocol,
+        server::{NaiveServerConfig, spawn_naive_server},
+    };
+    use std::sync::atomic::Ordering;
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (tcp_echo, _udp_echo) = spawn_echo_servers(shutdown_rx.clone()).await;
+    let tcp_target = TargetAddr::from(tcp_echo);
+    let (tls_cfg, cert_der) = generate_self_signed_server_config(
+        &["localhost".to_string(), "127.0.0.1".to_string()],
+        &[b"h2".to_vec(), b"http/1.1".to_vec()],
+    )
+    .unwrap();
+    let ca_pem = cert_der_to_pem(cert_der.as_ref());
+
+    for (send_reply_hdr, padding_enabled) in [(true, true), (false, true), (true, false)] {
+        let mut srv_cfg = NaiveServerConfig::new(NaiveProtocol::Https);
+        srv_cfg.username = Some("alice".to_string());
+        srv_cfg.password = Some("s3cr3t-naive".to_string());
+        srv_cfg.tls_server_config = Some(Arc::clone(&tls_cfg));
+        srv_cfg.enable_padding = padding_enabled;
+        srv_cfg.send_padding_type_reply = send_reply_hdr;
+
+        let (srv_addr, telemetry, _srv_task) = spawn_naive_server(srv_cfg, shutdown_rx.clone())
+            .await
+            .expect("spawn naive HTTPS server");
+
+        let mut cfg = naive_test_cfg(
+            "naive-h2",
+            srv_addr.port(),
+            NaiveProtocol::Https,
+            Some("s3cr3t-naive"),
+            Some(ca_pem.clone()),
+            padding_enabled,
+        );
+        cfg.extra_headers
+            .insert("X-Test-Header".to_string(), "naive-ok".to_string());
+        let client = Arc::new(NaiveOutbound::new(cfg).expect("NaiveOutbound::new"));
+
+        // Warm first connection and run 4 multiplexed streams concurrently including 128 KiB payload.
+        let mut warmup = client.connect_tcp(&tcp_target).await.expect("h2 warmup");
+        warmup.write_all(b"warm").await.unwrap();
+        warmup.flush().await.unwrap();
+        let mut wbuf = [0u8; 4];
+        warmup.read_exact(&mut wbuf).await.unwrap();
+        assert_eq!(&wbuf, b"warm");
+        drop(warmup);
+
+        let mut tasks = Vec::new();
+        for idx in 0..4usize {
+            let c = Arc::clone(&client);
+            let t = tcp_target.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut stream = c.connect_tcp(&t).await.expect("h2 mux connect");
+                let payload: Vec<u8> = (0..131_072)
+                    .map(|i| (((i * 31) + idx * 17) & 0xff) as u8)
+                    .collect();
+                stream.write_all(&payload).await.unwrap();
+                stream.flush().await.unwrap();
+                let mut echoed = vec![0u8; payload.len()];
+                stream.read_exact(&mut echoed).await.unwrap();
+                assert_eq!(echoed, payload);
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert_eq!(
+            telemetry.h2_connections.load(Ordering::Relaxed),
+            1,
+            "all concurrent streams should multiplex over 1 H2 connection"
+        );
+        let saw_extra = telemetry.recorded_headers().iter().any(|set| {
+            set.iter()
+                .any(|(k, v)| k == "x-test-header" && v == "naive-ok")
+        });
+        assert!(saw_extra, "server must observe configured extra-headers");
+
+        // Without custom CA (skip_cert_verify = false), self-signed cert must be rejected.
+        let no_ca_client = NaiveOutbound::new(naive_test_cfg(
+            "naive-no-ca",
+            srv_addr.port(),
+            NaiveProtocol::Https,
+            Some("s3cr3t-naive"),
+            None,
+            padding_enabled,
+        ))
+        .unwrap();
+        assert!(
+            no_ca_client.connect_tcp(&tcp_target).await.is_err(),
+            "self-signed cert must fail when custom CA is omitted"
+        );
+
+        // Wrong password must fail with PermissionDenied (HTTP 407).
+        let bad_pw_client = NaiveOutbound::new(naive_test_cfg(
+            "naive-bad-pw",
+            srv_addr.port(),
+            NaiveProtocol::Https,
+            Some("wrong-pass"),
+            Some(ca_pem.clone()),
+            padding_enabled,
+        ))
+        .unwrap();
+        let err = bad_pw_client
+            .connect_tcp(&tcp_target)
+            .await
+            .err()
+            .expect("wrong password must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+
+    let _ = shutdown_tx.send(true);
+}
+
+#[tokio::test]
+async fn naive_quic_h3_padding_multiplex_custom_ca_and_auth() {
+    use proxy_core::outbound::naive::{
+        NaiveOutbound, NaiveProtocol,
+        server::{NaiveServerConfig, spawn_naive_server},
+    };
+    use std::sync::atomic::Ordering;
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (tcp_echo, _udp_echo) = spawn_echo_servers(shutdown_rx.clone()).await;
+    let tcp_target = TargetAddr::from(tcp_echo);
+    let (tls_cfg, cert_der) = generate_self_signed_server_config(
+        &["localhost".to_string(), "127.0.0.1".to_string()],
+        &[b"h3".to_vec()],
+    )
+    .unwrap();
+    let ca_pem = cert_der_to_pem(cert_der.as_ref());
+
+    let mut srv_cfg = NaiveServerConfig::new(NaiveProtocol::Quic);
+    srv_cfg.username = Some("alice".to_string());
+    srv_cfg.password = Some("quic-secret".to_string());
+    srv_cfg.tls_server_config = Some(tls_cfg);
+    let (srv_addr, telemetry, _srv_task) = spawn_naive_server(srv_cfg, shutdown_rx.clone())
+        .await
+        .expect("spawn naive QUIC server");
+
+    let client = Arc::new(
+        NaiveOutbound::new(naive_test_cfg(
+            "naive-h3",
+            srv_addr.port(),
+            NaiveProtocol::Quic,
+            Some("quic-secret"),
+            Some(ca_pem.clone()),
+            true,
+        ))
+        .unwrap(),
+    );
+
+    let mut warmup = client.connect_tcp(&tcp_target).await.expect("h3 warmup");
+    warmup.write_all(b"h3-ok").await.unwrap();
+    warmup.flush().await.unwrap();
+    let mut wb = [0u8; 5];
+    warmup.read_exact(&mut wb).await.unwrap();
+    assert_eq!(&wb, b"h3-ok");
+    drop(warmup);
+
+    let mut tasks = Vec::new();
+    for idx in 0..4usize {
+        let c = Arc::clone(&client);
+        let t = tcp_target.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut s = c.connect_tcp(&t).await.expect("h3 mux connect");
+            let payload: Vec<u8> = (0..131_072)
+                .map(|i| (((i * 29) + idx * 13) & 0xff) as u8)
+                .collect();
+            s.write_all(&payload).await.unwrap();
+            s.flush().await.unwrap();
+            let mut echoed = vec![0u8; payload.len()];
+            s.read_exact(&mut echoed).await.unwrap();
+            assert_eq!(echoed, payload);
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
+    assert_eq!(telemetry.h3_connections.load(Ordering::Relaxed), 1);
+
+    let bad_pw = NaiveOutbound::new(naive_test_cfg(
+        "naive-h3-bad",
+        srv_addr.port(),
+        NaiveProtocol::Quic,
+        Some("nope"),
+        Some(ca_pem),
+        true,
+    ))
+    .unwrap();
+    let err = bad_pw
+        .connect_tcp(&tcp_target)
+        .await
+        .err()
+        .expect("wrong H3 password must fail");
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+    let _ = shutdown_tx.send(true);
+}
+
+#[tokio::test]
+async fn naive_http1_padded_and_unpadded_roundtrip() {
+    use proxy_core::outbound::naive::{
+        NaiveOutbound, NaiveProtocol,
+        server::{NaiveServerConfig, spawn_naive_server},
+    };
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (tcp_echo, _udp_echo) = spawn_echo_servers(shutdown_rx.clone()).await;
+    let tcp_target = TargetAddr::from(tcp_echo);
+
+    for padding_enabled in [true, false] {
+        let mut srv_cfg = NaiveServerConfig::new(NaiveProtocol::Http);
+        srv_cfg.username = Some("alice".to_string());
+        srv_cfg.password = Some("h1-pass".to_string());
+        srv_cfg.enable_padding = padding_enabled;
+        let (srv_addr, _telemetry, _srv_task) = spawn_naive_server(srv_cfg, shutdown_rx.clone())
+            .await
+            .expect("spawn naive HTTP/1.1 server");
+
+        let client = NaiveOutbound::new(naive_test_cfg(
+            "naive-h1",
+            srv_addr.port(),
+            NaiveProtocol::Http,
+            Some("h1-pass"),
+            None,
+            padding_enabled,
+        ))
+        .unwrap();
+        let mut s = client.connect_tcp(&tcp_target).await.expect("h1 connect");
+        let payload = b"naive-http1-echo-check-0123456789";
+        s.write_all(payload).await.unwrap();
+        s.flush().await.unwrap();
+        let mut buf = vec![0u8; payload.len()];
+        s.read_exact(&mut buf).await.unwrap();
+        assert_eq!(buf, payload);
+    }
+
+    let _ = shutdown_tx.send(true);
+}
+
+#[tokio::test]
+async fn naive_uot_v1_and_v2_over_padded_h2_and_h3() {
+    use proxy_core::outbound::naive::{
+        NaiveOutbound, NaiveProtocol,
+        server::{NaiveServerConfig, spawn_naive_server},
+    };
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (_tcp_echo, udp_echo) = spawn_echo_servers(shutdown_rx.clone()).await;
+    let udp_target = TargetAddr::from(udp_echo);
+
+    let (h2_tls, h2_cert) = generate_self_signed_server_config(
+        &["localhost".to_string(), "127.0.0.1".to_string()],
+        &[b"h2".to_vec()],
+    )
+    .unwrap();
+    let (h3_tls, h3_cert) = generate_self_signed_server_config(
+        &["localhost".to_string(), "127.0.0.1".to_string()],
+        &[b"h3".to_vec()],
+    )
+    .unwrap();
+
+    let mut h2_srv = NaiveServerConfig::new(NaiveProtocol::Https);
+    h2_srv.username = Some("alice".to_string());
+    h2_srv.password = Some("uot-pass".to_string());
+    h2_srv.tls_server_config = Some(h2_tls);
+    let (h2_addr, _, _) = spawn_naive_server(h2_srv, shutdown_rx.clone())
+        .await
+        .unwrap();
+
+    let mut h3_srv = NaiveServerConfig::new(NaiveProtocol::Quic);
+    h3_srv.username = Some("alice".to_string());
+    h3_srv.password = Some("uot-pass".to_string());
+    h3_srv.tls_server_config = Some(h3_tls);
+    let (h3_addr, _, _) = spawn_naive_server(h3_srv, shutdown_rx.clone())
+        .await
+        .unwrap();
+
+    for (proto, port, cert_pem, uot_ver) in [
+        (
+            NaiveProtocol::Https,
+            h2_addr.port(),
+            cert_der_to_pem(h2_cert.as_ref()),
+            1u8,
+        ),
+        (
+            NaiveProtocol::Https,
+            h2_addr.port(),
+            cert_der_to_pem(h2_cert.as_ref()),
+            2u8,
+        ),
+        (
+            NaiveProtocol::Quic,
+            h3_addr.port(),
+            cert_der_to_pem(h3_cert.as_ref()),
+            1u8,
+        ),
+        (
+            NaiveProtocol::Quic,
+            h3_addr.port(),
+            cert_der_to_pem(h3_cert.as_ref()),
+            2u8,
+        ),
+    ] {
+        let mut cfg = naive_test_cfg(
+            "naive-uot",
+            port,
+            proto,
+            Some("uot-pass"),
+            Some(cert_pem),
+            true,
+        );
+        cfg.udp = true;
+        cfg.udp_over_tcp = true;
+        cfg.udp_over_tcp_version = uot_ver;
+        let client = NaiveOutbound::new(cfg).unwrap();
+        assert!(client.udp_supported());
+
+        let sess = client.open_udp_session().await.expect("open UoT session");
+        let msg = format!("naive-uot-v{uot_ver}-{}", proto.as_str());
+        sess.send_to(msg.as_bytes(), &udp_target).await.unwrap();
+        let (reply, _src) = tokio::time::timeout(Duration::from_secs(3), sess.recv_from())
+            .await
+            .expect("UoT recv timeout")
+            .expect("UoT recv ok");
+        assert_eq!(reply, format!("UDP-ECHO:{msg}").into_bytes());
+    }
+
+    let _ = shutdown_tx.send(true);
+}
+
+#[tokio::test]
+async fn naive_concurrency_tunnel_rotation_network_change_and_engine_e2e() {
+    use proxy_core::{
+        config::ClashConfig,
+        engine::ProxyEngine,
+        outbound::naive::{
+            NaiveOutbound, NaiveProtocol,
+            server::{NaiveServerConfig, spawn_naive_server},
+        },
+    };
+    use std::sync::atomic::Ordering;
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (tcp_echo, _udp_echo) = spawn_echo_servers(shutdown_rx.clone()).await;
+    let tcp_target = TargetAddr::from(tcp_echo);
+
+    let (h2_tls, h2_cert) = generate_self_signed_server_config(
+        &["localhost".to_string(), "127.0.0.1".to_string()],
+        &[b"h2".to_vec()],
+    )
+    .unwrap();
+    let h2_pem = cert_der_to_pem(h2_cert.as_ref());
+
+    let (h3_tls, h3_cert) = generate_self_signed_server_config(
+        &["localhost".to_string(), "127.0.0.1".to_string()],
+        &[b"h3".to_vec()],
+    )
+    .unwrap();
+    let h3_pem = cert_der_to_pem(h3_cert.as_ref());
+
+    let mut h2_srv_cfg = NaiveServerConfig::new(NaiveProtocol::Https);
+    h2_srv_cfg.username = Some("alice".to_string());
+    h2_srv_cfg.password = Some("rot-pass".to_string());
+    h2_srv_cfg.tls_server_config = Some(h2_tls);
+    let (h2_addr, h2_tel, _) = spawn_naive_server(h2_srv_cfg, shutdown_rx.clone())
+        .await
+        .unwrap();
+
+    // 1. insecure_concurrency: 2 opens 2 distinct H2 connections.
+    let mut conc_cfg = naive_test_cfg(
+        "naive-conc",
+        h2_addr.port(),
+        NaiveProtocol::Https,
+        Some("rot-pass"),
+        Some(h2_pem.clone()),
+        true,
+    );
+    conc_cfg.insecure_concurrency = 2;
+    let conc_client = NaiveOutbound::new(conc_cfg).unwrap();
+    let mut s_a = conc_client.connect_tcp(&tcp_target).await.unwrap();
+    let mut s_b = conc_client.connect_tcp(&tcp_target).await.unwrap();
+    s_a.write_all(b"slot0").await.unwrap();
+    s_b.write_all(b"slot1").await.unwrap();
+    let mut ba = [0u8; 5];
+    let mut bb = [0u8; 5];
+    s_a.read_exact(&mut ba).await.unwrap();
+    s_b.read_exact(&mut bb).await.unwrap();
+    assert_eq!(&ba, b"slot0");
+    assert_eq!(&bb, b"slot1");
+    assert_eq!(h2_tel.h2_connections.load(Ordering::Relaxed), 2);
+    drop((s_a, s_b));
+
+    // on_network_change evicts cached H2 slots and reconnects cleanly.
+    let closed = conc_client.on_network_change();
+    assert!(closed >= 2);
+    let mut s_after = conc_client.connect_tcp(&tcp_target).await.unwrap();
+    s_after.write_all(b"after-net").await.unwrap();
+    let mut b_after = [0u8; 9];
+    s_after.read_exact(&mut b_after).await.unwrap();
+    assert_eq!(&b_after, b"after-net");
+    drop(s_after);
+
+    // 2. tunnel_timeout rotation on both H2 and H3 keeps existing active stream alive.
+    let mut rot_h2_cfg = naive_test_cfg(
+        "naive-rot-h2",
+        h2_addr.port(),
+        NaiveProtocol::Https,
+        Some("rot-pass"),
+        Some(h2_pem.clone()),
+        true,
+    );
+    rot_h2_cfg.tunnel_timeout = Duration::from_millis(80);
+    let before_h2 = h2_tel.h2_connections.load(Ordering::Relaxed);
+    let rot_h2 = NaiveOutbound::new(rot_h2_cfg).unwrap();
+    let mut old_s = rot_h2.connect_tcp(&tcp_target).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let mut new_s = rot_h2.connect_tcp(&tcp_target).await.unwrap();
+    assert!(
+        h2_tel.h2_connections.load(Ordering::Relaxed) >= before_h2 + 2,
+        "expired tunnel must rotate to a fresh H2 connection"
+    );
+    old_s.write_all(b"retired-ok").await.unwrap();
+    new_s.write_all(b"fresh-ok").await.unwrap();
+    let mut ob = [0u8; 10];
+    let mut nb = [0u8; 8];
+    old_s.read_exact(&mut ob).await.unwrap();
+    new_s.read_exact(&mut nb).await.unwrap();
+    assert_eq!(&ob, b"retired-ok");
+    assert_eq!(&nb, b"fresh-ok");
+
+    let mut h3_srv_cfg = NaiveServerConfig::new(NaiveProtocol::Quic);
+    h3_srv_cfg.username = Some("alice".to_string());
+    h3_srv_cfg.password = Some("rot-pass".to_string());
+    h3_srv_cfg.tls_server_config = Some(h3_tls);
+    let (h3_addr, h3_tel, _) = spawn_naive_server(h3_srv_cfg, shutdown_rx.clone())
+        .await
+        .unwrap();
+    let mut rot_h3_cfg = naive_test_cfg(
+        "naive-rot-h3",
+        h3_addr.port(),
+        NaiveProtocol::Quic,
+        Some("rot-pass"),
+        Some(h3_pem),
+        true,
+    );
+    rot_h3_cfg.tunnel_timeout = Duration::from_millis(80);
+    let rot_h3 = NaiveOutbound::new(rot_h3_cfg).unwrap();
+    let mut h3_old = rot_h3.connect_tcp(&tcp_target).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let mut h3_new = rot_h3.connect_tcp(&tcp_target).await.unwrap();
+    assert!(
+        h3_tel.h3_connections.load(Ordering::Relaxed) >= 2,
+        "expired H3 tunnel must rotate to a fresh QUIC connection"
+    );
+    h3_old.write_all(b"h3-retired").await.unwrap();
+    h3_new.write_all(b"h3-fresh").await.unwrap();
+    let mut h3_ob = [0u8; 10];
+    let mut h3_nb = [0u8; 8];
+    h3_old.read_exact(&mut h3_ob).await.unwrap();
+    h3_new.read_exact(&mut h3_nb).await.unwrap();
+    assert_eq!(&h3_ob, b"h3-retired");
+    assert_eq!(&h3_nb, b"h3-fresh");
+
+    // 3. Full ProxyEngine mixed-inbound -> Naive outbound E2E.
+    let yaml = format!(
+        r#"
+mixed-port: 0
+mode: rule
+proxies:
+  - name: NaiveLoop
+    type: naive
+    server: 127.0.0.1
+    port: {port}
+    protocol: https
+    username: alice
+    password: rot-pass
+    sni: localhost
+    ca: |
+      {pem_indented}
+rules:
+  - MATCH,NaiveLoop
+"#,
+        port = h2_addr.port(),
+        pem_indented = h2_pem.replace('\n', "\n      ")
+    );
+    let engine = ProxyEngine::start(ClashConfig::from_yaml_str(&yaml).unwrap())
+        .await
+        .expect("ProxyEngine::start with Naive node");
+    let mut proxy_sock = tokio::net::TcpStream::connect(engine.mixed_addr())
+        .await
+        .unwrap();
+    let connect_req = format!("CONNECT {tcp_target} HTTP/1.1\r\nHost: {tcp_target}\r\n\r\n");
+    proxy_sock.write_all(connect_req.as_bytes()).await.unwrap();
+    let mut resp_hdr = vec![0u8; 256];
+    let n = proxy_sock.read(&mut resp_hdr).await.unwrap();
+    let head = String::from_utf8_lossy(&resp_hdr[..n]);
+    assert!(
+        head.contains("200"),
+        "expected 200 from mixed inbound, got: {head}"
+    );
+    proxy_sock.write_all(b"engine-naive-e2e").await.unwrap();
+    let mut e2e_buf = [0u8; 16];
+    proxy_sock.read_exact(&mut e2e_buf).await.unwrap();
+    assert_eq!(&e2e_buf, b"engine-naive-e2e");
+
+    engine.shutdown();
+    let _ = shutdown_tx.send(true);
+}

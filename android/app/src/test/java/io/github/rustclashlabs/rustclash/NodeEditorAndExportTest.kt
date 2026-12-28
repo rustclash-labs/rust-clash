@@ -455,4 +455,124 @@ class NodeEditorAndExportTest {
         assertFalse(json.has("ws_opts"))
         assertEquals("/legacy", json.getJSONObject("ws-opts").getString("path"))
     }
+
+    @Test
+    fun naiveProxyDeepLinkRedactionAndEditorPreservation() {
+        val httpsUri = "naive+https://alice:super-secret-pass@edge.example.com:443?padding=true&uot=1#HK-Naive"
+        val quicUri = "naive+quic://bob:quic-secret@edge.example.com:443?uot=1&uot-version=2#SG-Naive"
+        assertEquals(
+            httpsUri,
+            NodeImportSupport.extractImportPayloadFromIntent(
+                action = "android.intent.action.VIEW",
+                mimeType = null,
+                extraText = null,
+                dataUriString = httpsUri,
+            ),
+        )
+        assertEquals(
+            quicUri,
+            NodeImportSupport.extractImportPayloadFromIntent(
+                action = "android.intent.action.VIEW",
+                mimeType = null,
+                extraText = null,
+                dataUriString = quicUri,
+            ),
+        )
+
+        val preview = NodeImportSupport.classifyExternalImportPreview("$httpsUri\n$quicUri")
+        assertEquals(NodeImportSupport.ExternalImportKind.PROXY_SHARE_URIS, preview.kind)
+        assertEquals(2, preview.proxyUriCount)
+        assertTrue(preview.protocols.contains("NaiveProxy"))
+        assertFalse(preview.sanitizedPayloadPreview.contains("super-secret-pass"))
+        assertFalse(preview.sanitizedPayloadPreview.contains("quic-secret"))
+
+        // Editor create (defaults to udp=false unless UoT enabled)
+        val createDraft = NodeEditorSupport.createInitialDraft(existingNode = null)
+        val created = NodeEditorSupport.validateAndBuildNodeJson(
+            draft = createDraft.copy(
+                selectedProto = "naive",
+                name = "new-naive",
+                server = "naive.example.com",
+                portText = "443",
+                username = "alice",
+                secret = "pw123",
+                naiveProtocol = "https",
+                naivePadding = true,
+                naiveUdpOverTcp = false,
+            ),
+            existingNode = null,
+        )
+        assertTrue(created is NodeEditorSupport.NodeBuildResult.Success)
+        val createdJson = (created as NodeEditorSupport.NodeBuildResult.Success).json
+        assertEquals("naive", createdJson.getString("type"))
+        assertEquals("https", createdJson.getString("protocol"))
+        assertEquals(false, createdJson.getBoolean("udp"))
+        assertEquals(false, createdJson.getBoolean("udp-over-tcp"))
+        assertEquals(true, createdJson.getBoolean("padding"))
+
+        // Editor edit/clone preserves redacted password + ca + ech-opts + extra-headers + timeouts
+        val rawRedacted = JSONObject(
+            """
+            {
+              "name": "hk-naive",
+              "type": "naive",
+              "server": "edge.example.com",
+              "port": 443,
+              "protocol": "quic",
+              "username": "alice",
+              "password": "***REDACTED***",
+              "sni": "edge.example.com",
+              "ca": "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----",
+              "ech-opts": { "enable": true, "query-server-name": "ech.example.com" },
+              "extra-headers": { "X-Custom": "***REDACTED***" },
+              "idle-timeout": 300,
+              "tunnel-timeout": 600,
+              "alpn": ["h3"],
+              "padding": true,
+              "insecure-concurrency": 2,
+              "udp": true,
+              "udp-over-tcp": true,
+              "udp-over-tcp-version": 2
+            }
+            """.trimIndent(),
+        )
+        val parsed = UiJsonParsers.parseNodeManagerSnapshot(
+            JSONObject()
+                .put("ok", true)
+                .put("nodes", org.json.JSONArray().put(rawRedacted))
+                .toString(),
+        )
+        val existing = parsed.nodes.single()
+        assertEquals("Naive·QUIC", existing.protocolShortBadge)
+        assertEquals("quic", existing.naiveProtocol)
+        assertEquals(2, existing.naiveUotVersion)
+        assertEquals(2, existing.naiveConcurrency)
+        assertTrue(existing.udp)
+
+        val editDraft = NodeEditorSupport.createInitialDraft(existingNode = existing)
+        assertEquals("quic", editDraft.naiveProtocol)
+        assertTrue(editDraft.naiveUdpOverTcp)
+        assertEquals(2, editDraft.naiveUotVersion)
+        assertEquals("2", editDraft.naiveConcurrencyText)
+
+        val edited = NodeEditorSupport.validateAndBuildNodeJson(
+            draft = editDraft.copy(server = "edge2.example.com"),
+            existingNode = existing,
+        )
+        assertTrue(edited is NodeEditorSupport.NodeBuildResult.Success)
+        val editedJson = (edited as NodeEditorSupport.NodeBuildResult.Success).json
+        assertEquals("edge2.example.com", editedJson.getString("server"))
+        assertEquals(NodeEditorSupport.REDACTED_SECRET, editedJson.getString("password"))
+        assertTrue(editedJson.getString("ca").contains("BEGIN CERTIFICATE"))
+        assertTrue(editedJson.getJSONObject("ech-opts").getBoolean("enable"))
+        assertEquals(
+            NodeEditorSupport.REDACTED_SECRET,
+            editedJson.getJSONObject("extra-headers").getString("X-Custom"),
+        )
+        assertEquals(300, editedJson.getInt("idle-timeout"))
+        assertEquals(600, editedJson.getInt("tunnel-timeout"))
+        assertEquals("h3", editedJson.getJSONArray("alpn").getString(0))
+        assertEquals(2, editedJson.getInt("udp-over-tcp-version"))
+        assertTrue(editedJson.getBoolean("udp"))
+    }
 }

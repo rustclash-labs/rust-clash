@@ -123,6 +123,11 @@ data class ProxyNodeItem(
     val wsHost: String = "",
     val maxEarlyData: Int = 0,
     val username: String = "",
+    val naiveProtocol: String = "https",
+    val naivePadding: Boolean = true,
+    val naiveUdpOverTcp: Boolean = false,
+    val naiveUotVersion: Int = 1,
+    val naiveConcurrency: Int = 1,
     val delayMs: Long? = null,
     val rawRedactedJson: String = "{}",
 ) {
@@ -132,6 +137,11 @@ data class ProxyNodeItem(
             "vless" -> "VLESS"
             "vmess" -> "VMess"
             "anytls" -> "AnyTLS"
+            "naive", "naiveproxy" -> when (naiveProtocol.lowercase(Locale.ROOT)) {
+                "quic", "h3" -> "NaiveProxy (QUIC)"
+                "http", "h1" -> "NaiveProxy (HTTP)"
+                else -> "NaiveProxy"
+            }
             "trojan" -> "Trojan"
             "hysteria2", "hy2" -> "Hysteria2"
             "tuic" -> "TUIC v5"
@@ -153,6 +163,11 @@ data class ProxyNodeItem(
             }
             "vmess" -> if (network.equals("ws", ignoreCase = true)) "VMess·WS" else "VMess"
             "anytls" -> "AnyTLS"
+            "naive", "naiveproxy" -> when (naiveProtocol.lowercase(Locale.ROOT)) {
+                "quic", "h3" -> "Naive·QUIC"
+                "http", "h1" -> "Naive·HTTP"
+                else -> "Naive"
+            }
             "trojan" -> if (network.equals("ws", ignoreCase = true)) "Trojan·WS" else "Trojan"
             "hysteria2", "hy2" -> "Hy2"
             "tuic" -> "TUIC"
@@ -638,6 +653,9 @@ data class AppUiState(
                 "vless" -> "VLESS"
                 "vmess" -> "VMess"
                 "anytls" -> "AnyTLS"
+                "naive", "naiveproxy" -> "Naive"
+                "naive+quic" -> "Naive·QUIC"
+                "naive+http" -> "Naive·HTTP"
                 "trojan" -> "Trojan"
                 "hysteria2", "hy2" -> "Hy2"
                 "tuic" -> "TUIC"
@@ -767,11 +785,35 @@ object UiJsonParsers {
             val name = n.optString("name")
             if (name.isBlank()) continue
             val rawType = n.optString("type", "ss")
-            val nodeType = if (rawType.equals("hy2", ignoreCase = true)) "hysteria2" else rawType
+            val nodeType = when {
+                rawType.equals("hy2", ignoreCase = true) -> "hysteria2"
+                rawType.equals("naiveproxy", ignoreCase = true) -> "naive"
+                else -> rawType
+            }
+            val parsedNaiveProto = n.optString("protocol", "https")
+                .trim()
+                .lowercase(Locale.ROOT)
+                .ifEmpty { "https" }
+            val parsedNaivePadding = if (n.has("padding") && !n.isNull("padding")) n.optBoolean("padding", true) else true
+            val parsedNaiveUot = when {
+                n.has("udp-over-tcp") && !n.isNull("udp-over-tcp") -> n.optBoolean("udp-over-tcp", false)
+                n.has("uot") && !n.isNull("uot") -> n.optBoolean("uot", false)
+                else -> false
+            }
+            val parsedNaiveUotVer = when {
+                n.has("udp-over-tcp-version") && !n.isNull("udp-over-tcp-version") -> n.optInt("udp-over-tcp-version", 1)
+                n.has("uot-version") && !n.isNull("uot-version") -> n.optInt("uot-version", 1)
+                else -> 1
+            }
+            val parsedNaiveConcurrency = n.optInt("insecure-concurrency", 1).coerceIn(1, 16)
             val sni = n.optString("servername").takeIf { it.isNotBlank() && it != "null" }
                 ?: n.optString("sni").takeIf { it.isNotBlank() && it != "null" }
                 ?: ""
-            val defaultTls = nodeType.lowercase(Locale.ROOT) in setOf("vless", "anytls", "trojan", "hysteria2", "tuic")
+            val defaultTls = when (nodeType.lowercase(Locale.ROOT)) {
+                "vless", "anytls", "trojan", "hysteria2", "tuic" -> true
+                "naive" -> parsedNaiveProto != "http" && parsedNaiveProto != "h1"
+                else -> false
+            }
             val wsOpts = n.optJSONObject("ws-opts") ?: n.optJSONObject("ws_opts")
             val wsHost = wsOpts?.optJSONObject("headers")?.let { hdrs ->
                 hdrs.optString("Host").takeIf { it.isNotBlank() }
@@ -820,12 +862,21 @@ object UiJsonParsers {
                     sni = sni,
                     tls = if (realityEnabled) true else if (n.has("tls")) n.optBoolean("tls", defaultTls) else defaultTls,
                     skipCertVerify = n.optBoolean("skip-cert-verify", false),
-                    udp = n.optBoolean("udp", true),
+                    udp = if (nodeType.equals("naive", ignoreCase = true)) {
+                        n.optBoolean("udp", false) && parsedNaiveUot
+                    } else {
+                        n.optBoolean("udp", true)
+                    },
                     network = effectiveNetwork,
                     wsPath = wsOpts?.optString("path", "") ?: "",
                     wsHost = wsHost,
                     maxEarlyData = wsOpts?.optInt("max-early-data", 0) ?: 0,
                     username = n.optString("username", "").takeIf { it != "null" && it != "***REDACTED***" } ?: "",
+                    naiveProtocol = parsedNaiveProto,
+                    naivePadding = parsedNaivePadding,
+                    naiveUdpOverTcp = parsedNaiveUot,
+                    naiveUotVersion = if (parsedNaiveUotVer == 2) 2 else 1,
+                    naiveConcurrency = parsedNaiveConcurrency,
                     delayMs = delaysMap[name],
                     rawRedactedJson = n.toString(),
                 ),
@@ -1212,6 +1263,7 @@ object UiJsonParsers {
             "vless" -> "VLESS"
             "trojan" -> "Trojan"
             "anytls" -> "AnyTLS"
+            "naive", "naiveproxy" -> "Naive"
             "" -> "未知协议"
             else -> rawProto.trim().uppercase(Locale.ROOT)
         }

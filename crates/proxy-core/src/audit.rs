@@ -216,6 +216,16 @@ fn node_tls_and_skip_verify(node: &ProxyNodeConfig) -> (bool, bool, bool) {
             skip_cert_verify,
             ..
         } => (*tls, *skip_cert_verify && *tls, !*tls),
+        ProxyNodeConfig::Naive {
+            protocol,
+            skip_cert_verify,
+            ..
+        } => {
+            let is_http = protocol.trim().eq_ignore_ascii_case("http")
+                || protocol.trim().eq_ignore_ascii_case("h1");
+            let encrypted = !is_http;
+            (encrypted, *skip_cert_verify && encrypted, is_http)
+        }
     }
 }
 
@@ -229,6 +239,9 @@ fn node_udp_enabled(node: &ProxyNodeConfig) -> bool {
         | ProxyNodeConfig::Anytls { udp, .. }
         | ProxyNodeConfig::Trojan { udp, .. }
         | ProxyNodeConfig::Socks5 { udp, .. } => *udp,
+        ProxyNodeConfig::Naive {
+            udp, udp_over_tcp, ..
+        } => *udp && *udp_over_tcp,
         ProxyNodeConfig::Http { .. } => false,
     }
 }
@@ -323,6 +336,20 @@ fn credentials_differ(a: &ProxyNodeConfig, b: &ProxyNodeConfig) -> bool {
                 ..
             },
         ) => ua != ub || pa != pb,
+        (
+            ProxyNodeConfig::Naive {
+                username: ua,
+                password: pa,
+                extra_headers: ha,
+                ..
+            },
+            ProxyNodeConfig::Naive {
+                username: ub,
+                password: pb,
+                extra_headers: hb,
+                ..
+            },
+        ) => ua != ub || pa != pb || ha != hb,
         _ => true,
     }
 }

@@ -21,6 +21,9 @@ object NodeImportSupport {
         "vless",
         "vmess",
         "anytls",
+        "naive+https",
+        "naive+quic",
+        "naive+http",
         "trojan",
         "hysteria2",
         "hy2",
@@ -165,11 +168,11 @@ object NodeImportSupport {
             "encryption|decryption|sid|signature|sign)"
 
     private val PROXY_SHARE_SCHEME_REGEX = Regex(
-        """(?i)\b(ss|ssr|ssd|vless|vmess|anytls|trojan|socks5|socks5s|socks5h|socks|http-proxy|https-proxy|hysteria2|hy2|hysteria|tuic|wireguard|wg|snell)://[^\s"'`<>\]})]+""",
+        """(?i)\b(ss|ssr|ssd|vless|vmess|anytls|naive\+https|naive\+quic|naive\+http|trojan|socks5|socks5s|socks5h|socks|http-proxy|https-proxy|hysteria2|hy2|hysteria|tuic|wireguard|wg|snell)://[^\s"'`<>\]})]+""",
     )
 
     private val REDACT_PROXY_URI_REGEX = Regex(
-        """(?i)\b(ss|ssr|ssd|vless|vmess|anytls|trojan|socks5|socks5s|socks5h|socks|http-proxy|https-proxy|hysteria2|hy2|hysteria|tuic|wireguard|wg|snell|clash)://[^\s"'`<>\]})]*""",
+        """(?i)\b(ss|ssr|ssd|vless|vmess|anytls|naive\+https|naive\+quic|naive\+http|trojan|socks5|socks5s|socks5h|socks|http-proxy|https-proxy|hysteria2|hy2|hysteria|tuic|wireguard|wg|snell|clash)://[^\s"'`<>\]})]*""",
     )
 
     private val HTTP_URL_REGEX = Regex(
@@ -495,6 +498,7 @@ object NodeImportSupport {
             "vless" -> "VLESS"
             "vmess" -> "VMess"
             "anytls" -> "AnyTLS"
+            "naive", "naiveproxy", "naive+https", "naive+quic", "naive+http" -> "NaiveProxy"
             "trojan" -> "Trojan"
             "socks5", "socks5s", "socks5h", "socks" -> "SOCKS5"
             "http-proxy", "https-proxy" -> "HTTP"

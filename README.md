@@ -69,7 +69,7 @@
 
 - **稳定、低功耗的 100% 纯 Rust 内核与 `smoltcp 0.14` 用户态 TUN**：无 Go / C 代理边车依赖；事件驱动 `0 Hz` 空闲唤醒，移动端针对续航深度调优（`32 KiB` 每流 TUN 缓冲、出站 `TCP_KEEPIDLE = 180s` 减少蜂窝/Wi-Fi 射频唤醒、`PowerManager.isPowerSaveMode` 省电模式直连内核低功耗态）。桌面端纯 Rust 进程常驻 `~10–25 MiB` RSS，Android 完整客户端（JVM + Compose UI + Rust `.so`）实机长测稳定在 `63.6–84.9 MB` 私有 `RssAnon`。
 - **一套内核覆盖 Android、Windows、macOS 和 Linux**：原生 Jetpack Compose Android 客户端、Tauri 2 桌面客户端、无头 CLI 与内嵌 Web 控制台。
-- **主流出站协议全覆盖**：100% 纯 Rust 原生支持 **VLESS**（含 `REALITY` + `xtls-rprx-vision` 与后量子 `mlkem768x25519plus` 0-RTT/1-RTT）、**VMess AEAD**、**Hysteria2**（含 Salamander 混淆与端口跳跃）、**TUIC v5**、**Trojan**、**AnyTLS v2**、**Shadowsocks（AEAD / 2022）** 与 **SOCKS5 / HTTP(S)**。
+- **主流出站协议全覆盖**：100% 纯 Rust 原生支持 **VLESS**（含 `REALITY` + `xtls-rprx-vision` 与后量子 `mlkem768x25519plus` 0-RTT/1-RTT）、**VMess AEAD**、**Hysteria2**（含 Salamander 混淆与端口跳跃）、**TUIC v5**、**Trojan**、**AnyTLS v2**、**NaiveProxy**（`HTTPS / HTTP/2`、`QUIC / HTTP/3` 与 `HTTP/1.1`，支持 Variant1 双向填充、UoT v1/v2、自定义 CA 与 ECH）、**Shadowsocks（AEAD / 2022）** 与 **SOCKS5 / HTTP(S)**。
 - **Fail-Closed 订阅兼容性与两阶段原子更新**：导入与刷新订阅均产出结构化 `CompatibilityReport`（记录被跳过协议、变空策略组、`mrs`/`file` 规则集裁剪与 `relay`/`smart` 降级）；变空策略组默认 fail-closed 为 `REJECT` 而绝不跨区回填；支持开启**严格兼容模式（`strict_compat`）**直接拒收降级订阅，并通过 `Prepare → Activate → Commit` 两阶段事务保证任何更新失败自动回滚不破坏在用配置。
 - **多传输层国内外分流 DNS**：支持 `Fake-IP` 与真实 IP 模式，内置 `UDP`、`TCP`、`DoT` 与多路复用 `HTTP/2 DoH` 并发竞速及 `Smart CN` 一键分流。
 - **白盒化网络诊断与配置安全审计（`Clippy for Clash`）**：内置“网站打不开”一键排障医生、`DNS → 隧道 → TLS → HTTP TTFB` 分段耗时瀑布图、真实 UDP 连通性校验、静态安全评分（`0–100`）与零耗电被动健康监测。
@@ -78,7 +78,7 @@
 
 ## 下载
 
-从 [`v0.5.23` 最新正式版](https://github.com/rustclash-labs/rust-clash/releases/latest) 获取对应平台安装包（所有构建产物均附带 `SHA256SUMS.txt` 校验文件）。
+从 [`v0.5.24` 最新正式版](https://github.com/rustclash-labs/rust-clash/releases/latest) 获取对应平台安装包（所有构建产物均附带 `SHA256SUMS.txt` 校验文件）。
 
 | 平台 | 验证成熟度 | 安装包 | 说明 |
 | --- | --- | --- | --- |

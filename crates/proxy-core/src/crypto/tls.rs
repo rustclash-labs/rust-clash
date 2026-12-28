@@ -198,6 +198,121 @@ pub fn build_quic_tls_client_config(
     Ok(Arc::new(cfg))
 }
 
+/// Parse one or more X.509 certificates strictly from an inline PEM string.
+/// Rejects inputs lacking a `-----BEGIN CERTIFICATE-----` header so config values
+/// are never misinterpreted as filesystem paths.
+pub fn parse_pem_certificates(pem: &str) -> io::Result<Vec<CertificateDer<'static>>> {
+    use rustls::pki_types::pem::PemObject;
+
+    let trimmed = pem.trim();
+    if !trimmed.contains("-----BEGIN CERTIFICATE-----") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "inline PEM CA must contain at least one '-----BEGIN CERTIFICATE-----' block",
+        ));
+    }
+    let mut certs = Vec::new();
+    for entry in CertificateDer::pem_slice_iter(trimmed.as_bytes()) {
+        let cert = entry.map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid PEM CA certificate: {e}"),
+            )
+        })?;
+        certs.push(cert);
+    }
+    if certs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "no valid X.509 certificates found in PEM CA string",
+        ));
+    }
+    Ok(certs)
+}
+
+/// Validate a raw TLS `ECHConfigList` (RFC 9460 SvcParam `ech`) against the `aws-lc-rs` HPKE suites.
+pub fn validate_ech_config_list(raw: &[u8]) -> io::Result<rustls::client::EchConfig> {
+    if raw.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "ECHConfigList cannot be empty",
+        ));
+    }
+    let bytes = rustls::pki_types::EchConfigListBytes::from(raw.to_vec());
+    rustls::client::EchConfig::new(bytes, rustls::crypto::aws_lc_rs::hpke::ALL_SUPPORTED_SUITES)
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid or unsupported ECHConfigList: {e}"),
+            )
+        })
+}
+
+/// Build an isolated TLS `ClientConfig` for a NaiveProxy outbound (`HTTPS`/H2 or `QUIC`/H3).
+///
+/// When `custom_root_ca_der` is `Some(certs)` and non-empty, it replaces the default WebPKI root
+/// store (matching Mihomo Naive `ca` semantics). When `ech_config_list` is `Some(raw)`, ECH
+/// negotiation is strictly required via `EchMode::Enable`.
+pub fn build_naive_tls_client_config(
+    skip_cert_verify: bool,
+    custom_root_ca_der: Option<&[CertificateDer<'static>]>,
+    extra_ca_der: &[CertificateDer<'static>],
+    alpn_protocols: &[Vec<u8>],
+    ech_config_list: Option<&[u8]>,
+    enable_early_data: bool,
+) -> io::Result<Arc<ClientConfig>> {
+    let provider = Arc::clone(&DEFAULT_CRYPTO_PROVIDER);
+    let wants_verifier = if let Some(ech_raw) = ech_config_list {
+        let ech_cfg = validate_ech_config_list(ech_raw)?;
+        ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_ech(rustls::client::EchMode::Enable(ech_cfg))
+            .map_err(|e| io::Error::other(format!("rustls ECH config failed: {e}")))?
+    } else {
+        ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| io::Error::other(format!("rustls version config failed: {e}")))?
+    };
+
+    let mut cfg = if skip_cert_verify {
+        wants_verifier
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(InsecureSkipVerifier(provider)))
+            .with_no_client_auth()
+    } else if let Some(custom_certs) = custom_root_ca_der.filter(|c| !c.is_empty()) {
+        let mut roots = RootCertStore::empty();
+        for cert in custom_certs {
+            roots.add(cert.clone()).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid custom root CA cert: {e}"),
+                )
+            })?;
+        }
+        wants_verifier
+            .with_root_certificates(roots)
+            .with_no_client_auth()
+    } else if !extra_ca_der.is_empty() {
+        let mut roots = (**WEBPKI_ROOT_STORE).clone();
+        for cert in extra_ca_der {
+            roots
+                .add(cert.clone())
+                .map_err(|e| io::Error::other(format!("failed adding extra root cert: {e}")))?;
+        }
+        wants_verifier
+            .with_root_certificates(roots)
+            .with_no_client_auth()
+    } else {
+        wants_verifier
+            .with_root_certificates(Arc::clone(&WEBPKI_ROOT_STORE))
+            .with_no_client_auth()
+    };
+
+    cfg.resumption = Resumption::in_memory_sessions(64);
+    cfg.alpn_protocols = alpn_protocols.to_vec();
+    cfg.enable_early_data = enable_early_data;
+    Ok(Arc::new(cfg))
+}
+
 /// Generate an ephemeral self-signed X.509 certificate and matching `ServerConfig`
 /// for AnyTLS / VLESS-TLS server listeners and loopback integration tests.
 pub fn generate_self_signed_server_config(
@@ -398,5 +513,89 @@ mod tests {
             HandshakeKind::Full,
             "verified QUIC config must not share session cache with verified TCP config"
         );
+    }
+
+    #[test]
+    fn naive_pem_ca_replaces_trust_root_and_ech_validation_fails_closed() {
+        // Non-PEM input (even path-like) must be rejected fail-closed.
+        assert!(parse_pem_certificates("/etc/ssl/certs/ca-certificates.crt").is_err());
+        assert!(parse_pem_certificates("not-a-pem").is_err());
+        assert!(validate_ech_config_list(&[]).is_err());
+        assert!(validate_ech_config_list(&[0x00, 0x01, 0x02]).is_err());
+
+        let certified_a = rcgen::generate_simple_self_signed(vec!["naive-a.test".into()]).unwrap();
+        let pem_a = certified_a.cert.pem();
+        let certs_a = parse_pem_certificates(&pem_a).expect("parse valid inline PEM CA");
+        assert_eq!(certs_a.len(), 1);
+
+        let certified_b = rcgen::generate_simple_self_signed(vec!["naive-b.test".into()]).unwrap();
+        let key_der_b = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            certified_b.key_pair.serialize_der(),
+        ));
+        let server_b = ServerConfig::builder_with_provider(Arc::clone(&DEFAULT_CRYPTO_PROVIDER))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certified_b.cert.der().clone()], key_der_b)
+            .unwrap();
+        let key_der_a = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            certified_a.key_pair.serialize_der(),
+        ));
+        let server_a = ServerConfig::builder_with_provider(Arc::clone(&DEFAULT_CRYPTO_PROVIDER))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certified_a.cert.der().clone()], key_der_a)
+            .unwrap();
+
+        let client_cfg = build_naive_tls_client_config(
+            false,
+            Some(&certs_a),
+            &[],
+            &[b"h2".to_vec()],
+            None,
+            false,
+        )
+        .unwrap();
+        // Matching custom CA succeeds.
+        assert_eq!(
+            run_in_memory_tls_handshake(&client_cfg, &Arc::new(server_a), "naive-a.test"),
+            HandshakeKind::Full
+        );
+        // Unrelated cert fails verification.
+        let mut c = ClientConnection::new(
+            Arc::clone(&client_cfg),
+            parse_server_name("naive-b.test").unwrap(),
+        )
+        .unwrap();
+        let mut s = ServerConnection::new(Arc::new(server_b)).unwrap();
+        let mut failed = false;
+        for _ in 0..8 {
+            let mut c2s = Vec::new();
+            while c.wants_write() {
+                c.write_tls(&mut c2s).unwrap();
+            }
+            if !c2s.is_empty() {
+                let mut sl = c2s.as_slice();
+                let _ = s.read_tls(&mut sl);
+                if s.process_new_packets().is_err() {
+                    failed = true;
+                    break;
+                }
+            }
+            let mut s2c = Vec::new();
+            while s.wants_write() {
+                s.write_tls(&mut s2c).unwrap();
+            }
+            if !s2c.is_empty() {
+                let mut sl = s2c.as_slice();
+                let _ = c.read_tls(&mut sl);
+                if c.process_new_packets().is_err() {
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        assert!(failed, "custom CA store must reject unrelated server cert");
     }
 }

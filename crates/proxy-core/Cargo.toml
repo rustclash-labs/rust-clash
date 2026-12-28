@@ -1,6 +1,6 @@
 [package]
 name = "proxy-core"
-description = "Pure-Rust multi-protocol proxy kernel supporting Shadowsocks (AEAD/2022), VMess AEAD, VLESS (Encryption + REALITY + XTLS Vision), Trojan, Hysteria2, TUIC v5, AnyTLS v2, HTTP/SOCKS5, Fake-IP DNS, smoltcp TUN, and Mihomo-compatible Rule Engine & Control API"
+description = "Pure-Rust multi-protocol proxy kernel supporting Shadowsocks (AEAD/2022), VMess AEAD, VLESS (Encryption + REALITY + XTLS Vision), Trojan, Hysteria2, TUIC v5, AnyTLS v2, NaiveProxy (HTTP/2 & HTTP/3), HTTP/SOCKS5, Fake-IP DNS, smoltcp TUN, and Mihomo-compatible Rule Engine & Control API"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -33,6 +33,7 @@ rcgen.workspace = true
 smoltcp.workspace = true
 axum.workspace = true
 http.workspace = true
+h2.workspace = true
 tokio-tungstenite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
